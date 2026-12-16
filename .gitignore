@@ -1,0 +1,47 @@
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+.envrc
+*.pem
+*.key
+*.p12
+*.pfx
+*.ppk
+id_rsa*
+id_ed25519*
+.ssh/
+secrets/
+credentials*.json
+*.local.*
+*.local
+
+# Generated data, evidence and logs
+/data/
+/artifacts/
+/logs/
+/backups/
+*.log
+*.db
+*.db-*
+*.sqlite*
+*.sql.gz
+*.dump
+
+# Python, tests and packaging
+.venv*/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage*
+htmlcov/
+
+.DS_Store
+.idea/
+.vscode/

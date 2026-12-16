@@ -1,0 +1,22 @@
+[project]
+name = "agentx"
+version = "0.0.1"
+description = "AgentX continuous research system"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "pydantic>=2.10,<3",
+    "SQLAlchemy[asyncio]>=2.0,<2.1",
+    "alembic>=1.14,<2",
+]
+
+[dependency-groups]
+dev = ["pytest>=8,<10"]
+
+[build-system]
+requires = ["uv_build==0.11.32"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-config --strict-markers"
