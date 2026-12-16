@@ -1,0 +1,178 @@
+"""Explicitly collected by scripts/test_mysql.py, never uses application env targets."""
+
+import asyncio
+import os
+import subprocess
+import sys
+
+import pytest
+from pydantic import SecretStr
+from sqlalchemy import exc, text
+
+from agentx.persistence import DatabaseSettings, open_database
+
+
+@pytest.fixture(scope="module")
+def app():
+    return DatabaseSettings(
+        host="127.0.0.1",
+        port=int(os.environ["AGENTX_TEST_PORT"]),
+        database="agentx",
+        username="ax_app",
+        password=os.environ["AGENTX_TEST_APP_KEY"],
+    )
+
+
+async def schema(app):
+    async with open_database(app) as sessions, sessions.begin() as session:
+        version = await session.scalar(text("SELECT VERSION()"))
+        assert version.startswith("8.4."), version
+        tables = (await session.scalars(text("SHOW TABLES"))).all()
+        if not tables:
+            return None
+        assert tables == ["alembic_version"]
+        return (await session.scalars(text("SELECT version_num FROM alembic_version"))).all()
+
+
+@pytest.fixture(scope="module")
+def migration_history(app):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AGENTX_")}
+    env.update(
+        AGENTX_DB_HOST=app.host,
+        AGENTX_DB_PORT=str(app.port),
+        AGENTX_DB_NAME=app.database,
+        AGENTX_MIGRATION_USER="ax_migration",
+        AGENTX_MIGRATION_PASSWORD=os.environ["AGENTX_TEST_MIGRATION_KEY"],
+    )
+    history = [asyncio.run(schema(app))]
+    assert history == [None], "Migration test requires an empty database"
+    for command, revision in [("upgrade", "head"), ("downgrade", "base"), ("upgrade", "head")]:
+        subprocess.run(
+            [sys.executable, "-m", "alembic", command, revision],
+            env=env,
+            check=True,
+            timeout=30,
+        )
+        history.append(asyncio.run(schema(app)))
+    return history
+
+
+def test_migrations_from_empty_schema(migration_history):
+    assert migration_history == [None, ["0001"], [], ["0001"]]
+
+
+@pytest.mark.asyncio
+async def test_invalid_login_is_rejected(app):
+    bad_login = app.model_copy(update={"password": SecretStr("invalid")})
+    with pytest.raises(exc.DBAPIError) as error:
+        async with open_database(bad_login) as sessions, sessions.begin() as session:
+            await session.connection()
+    assert error.value.orig.args[0] == 1045
+
+
+@pytest.mark.asyncio
+async def test_app_cannot_migrate(app, migration_history):
+    assert migration_history[-1] == ["0001"]
+    async with open_database(app) as sessions:
+        for sql in (
+            "CREATE TABLE forbidden (id INT)",
+            "DELETE FROM alembic_version",
+        ):
+            with pytest.raises(exc.DBAPIError) as error:
+                async with sessions.begin() as session:
+                    await session.execute(text(sql))
+            assert error.value.orig.args[0] == 1142
+
+
+@pytest.mark.asyncio
+async def test_commit_and_rollback(app):
+    async with open_database(app, pool_size=1) as sessions:
+        async with sessions.begin() as session:
+            await session.execute(text("INSERT INTO scratch.probe VALUES (1)"))
+        with pytest.raises(exc.IntegrityError) as error:
+            async with sessions.begin() as session:
+                await session.execute(text("INSERT INTO scratch.probe VALUES (2)"))
+                await session.execute(text("INSERT INTO scratch.probe VALUES (1)"))
+        assert error.value.orig.args[0] == 1062
+        async with sessions.begin() as session:
+            assert await session.scalar(text("SELECT 1")) == 1
+
+    # Independent connection sees the commit and no partial writes from the failed unit.
+    async with open_database(app) as fresh, fresh.begin() as reader:
+        assert (
+            await reader.scalars(text("SELECT id FROM scratch.probe WHERE id IN (1, 2)"))
+        ).all() == [1]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_sessions_and_pool_timeout(app):
+    async with open_database(app, pool_size=2, pool_timeout=0.2) as sessions:
+        barrier = asyncio.Barrier(2)
+
+        async def worker():
+            async with sessions.begin() as session:
+                connection = await session.scalar(text("SELECT CONNECTION_ID()"))
+                await barrier.wait()
+                return connection
+
+        async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+            first = group.create_task(worker())
+            second = group.create_task(worker())
+        assert first.result() != second.result()
+
+        async with sessions.begin() as one, sessions.begin() as two:
+            await one.connection()
+            await two.connection()
+            with pytest.raises(exc.TimeoutError):
+                async with sessions.begin() as third:
+                    await third.connection()
+        async with sessions.begin() as recovered:
+            assert await recovered.scalar(text("SELECT 1")) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancel_active_query_releases_only_slot(app):
+    async with open_database(app, pool_size=1, pool_timeout=1) as sessions:
+        # Let the timeout reach begin() so the transaction cannot commit.
+        with pytest.raises(TimeoutError):
+            async with sessions.begin() as session:
+                await session.connection()
+                async with asyncio.timeout(0.2):
+                    await session.execute(text("SELECT SLEEP(3)"))
+        async with sessions.begin() as recovered:
+            assert await recovered.scalar(text("SELECT 1")) == 1
+
+
+@pytest.mark.asyncio
+async def test_task_cancellation_rolls_back_and_returns_connection(app):
+    async with open_database(app, pool_size=1, pool_timeout=1) as sessions:
+        inserted = asyncio.Event()
+
+        async def interrupted():
+            async with sessions.begin() as session:
+                await session.execute(text("INSERT INTO scratch.probe VALUES (3)"))
+                inserted.set()
+                await asyncio.Event().wait()
+
+        async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+            task = group.create_task(interrupted())
+            await inserted.wait()
+            task.cancel()
+        assert task.cancelled()
+        async with sessions.begin() as reader:
+            assert (
+                await reader.scalar(text("SELECT COUNT(*) FROM scratch.probe WHERE id=3")) == 0
+            )
+
+
+@pytest.mark.asyncio
+async def test_dispose_releases_server_connection_on_exception(app):
+    # A MySQL named lock survives COMMIT and is released when the connection closes.
+    acquire = text("SELECT GET_LOCK('ax_dispose', 2)")
+    with pytest.raises(RuntimeError, match="shutdown"):
+        async with open_database(app) as sessions:
+            async with sessions.begin() as session:
+                assert await session.scalar(acquire) == 1
+            raise RuntimeError("shutdown")
+    async with open_database(app) as fresh, fresh.begin() as session:
+        assert await session.scalar(acquire) == 1

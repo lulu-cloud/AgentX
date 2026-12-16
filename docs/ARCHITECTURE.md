@@ -1,6 +1,6 @@
 # AgentX 总体架构
 
-**Phase 0.1 设计稿，待独立 Review。** 当前代码只有工程骨架。目标是 Python 模块化单体，内部运行机制见 [ADR 0002](adr/0002-research-control.md)。下文描述目标行为，[路线图](ROADMAP.md) 列出验证时间。
+**Phase 0.1 架构已通过独立 Review。** 实现范围见[当前进度](STATUS.md)。目标是 Python 模块化单体，内部运行机制见 [ADR 0002](adr/0002-research-control.md)。下文描述目标行为，[路线图](ROADMAP.md) 列出验证时间。
 
 ## 一次研究如何延续到下次
 

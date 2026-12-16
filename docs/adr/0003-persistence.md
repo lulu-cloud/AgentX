@@ -1,6 +1,6 @@
 # 0003 Phase 1 持久化验证范围
 
-2026-12-16 · 已确定验证范围，驱动兼容性待实测
+2026-12-16 · 已确定验证范围。负责人已授权 Phase 1，隔离验证结果待独立 Review
 
 依据为负责人 Phase 0.1 指示和 [P1-05、P2-03](../reviews/phase-00.md)。
 
@@ -12,4 +12,6 @@ Phase 1 以 MySQL 8.4 LTS、SQLAlchemy 2 异步引擎和 Alembic 为验证基线
 
 ## 验证与回退
 
-Phase 1 记录驱动、迁移、取消和连接回收测试结果。若兼容性不通过，先报告复现步骤和备选驱动的代价，等待确认再切换。测试资源限于可销毁的独立环境。本文不批准安装数据库、添加依赖或部署。
+本地无 Docker，使用临时目录中的 MySQL 8.4.10，仅绑定回环地址。SQLAlchemy 2.0.59、asyncmy 0.2.18 与 Alembic 1.20.1 通过[基础集成测试](../../tests/mysql_integration.py)。保留 asyncmy，增加 cryptography 支持新账号首次通过 TCP 使用 caching_sha2_password 认证。pytest-asyncio 负责异步测试，Ruff 检查代码与格式。CI 使用一次性 Docker 容器。
+
+测试仅覆盖空迁移与合成数据。回退到 base 清空版本行，保留 Alembic 元数据表。后续含业务 DDL 的迁移需单独验证回退和故障恢复。若出现驱动不兼容，先记录复现步骤和替换代价，等待确认再切换。未授权接入生产或部署。

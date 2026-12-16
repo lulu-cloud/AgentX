@@ -1,0 +1,95 @@
+"""Run the integration suite against one disposable Docker container."""
+
+import os
+import secrets
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+
+
+def run_tests(port: int, execute_sql: Callable[[str], None]) -> int:
+    app = secrets.token_hex(24)
+    migration = secrets.token_hex(24)
+    execute_sql(f"""
+        SELECT VERSION();
+        CREATE DATABASE agentx;
+        CREATE DATABASE scratch;
+        CREATE TABLE scratch.probe (id INT PRIMARY KEY) ENGINE=InnoDB;
+        CREATE USER 'ax_app'@'%' IDENTIFIED BY '{app}';
+        CREATE USER 'ax_migration'@'%' IDENTIFIED BY '{migration}';
+        GRANT SELECT ON agentx.* TO 'ax_app'@'%';
+        GRANT SELECT, INSERT ON scratch.probe TO 'ax_app'@'%';
+        GRANT SELECT, CREATE, INSERT, UPDATE, DELETE ON agentx.* TO 'ax_migration'@'%';
+    """)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTX_", "MYSQL_"))}
+    env.update(
+        AGENTX_TEST_PORT=str(port),
+        AGENTX_TEST_APP_KEY=app,
+        AGENTX_TEST_MIGRATION_KEY=migration,
+    )
+    return subprocess.call(
+        [sys.executable, "-m", "pytest", "-v", "--durations=0", "tests/mysql_integration.py"],
+        env=env,
+    )
+
+
+def main() -> int:
+    root = secrets.token_hex(24)
+    container = subprocess.check_output(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "-d",
+            "-p",
+            "127.0.0.1::3306",
+            "-e",
+            "MYSQL_ROOT_PASSWORD",
+            "-e",
+            "MYSQL_ROOT_HOST=127.0.0.1",
+            "mysql:8.4",
+        ],
+        env={**os.environ, "MYSQL_ROOT_PASSWORD": root},
+        text=True,
+    ).strip()
+    try:
+        client = [
+            "docker",
+            "exec",
+            "-i",
+            "-e",
+            "MYSQL_PWD",
+            container,
+            "mysql",
+            "--protocol=TCP",
+            "-h127.0.0.1",
+            "-uroot",
+            "--connect-timeout=2",
+        ]
+        env = {**os.environ, "MYSQL_PWD": root}
+
+        def execute_sql(sql: str) -> None:
+            subprocess.run(client, input=sql, text=True, env=env, check=True)
+
+        # The image's initialization server has networking disabled.
+        for _ in range(90):
+            check = subprocess.run(
+                [*client, "-e", "SELECT 1"], env=env, capture_output=True, timeout=5
+            )
+            if check.returncode == 0:
+                break
+            time.sleep(1)
+        else:
+            raise TimeoutError("Disposable MySQL did not become ready")
+        address = subprocess.check_output(["docker", "port", container, "3306/tcp"], text=True)
+        host, port = address.strip().rsplit(":", 1)
+        if host != "127.0.0.1":
+            raise RuntimeError("Expected a loopback-only port")
+        return run_tests(int(port), execute_sql)
+    finally:
+        subprocess.run(["docker", "rm", "-f", "-v", container], check=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
