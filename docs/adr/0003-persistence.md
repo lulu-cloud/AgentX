@@ -2,6 +2,8 @@
 
 2026-12-16 · 已确定验证范围。负责人已授权 Phase 1，隔离验证结果待独立 Review
 
+> 2026-12-25 · [Phase 1 独立 Review](../reviews/phase-01.md) 已获 PASS_WITH_COMMENTS。下文保留原验证范围与历史结果，业务表授权、提交结果未知、Docker Context、镜像复现及深度脱敏仍待验收。
+
 依据为负责人 Phase 0.1 指示和 [P1-05、P2-03](../reviews/phase-00.md)。
 
 ## 决定与理由
