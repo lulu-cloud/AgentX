@@ -1,13 +1,13 @@
 # AgentX 当前进度 · 2026-12-25
 
-**Phase 1 持久化基础设施已通过独立 Review。本轮仅修订文档，DataX 接入设计待按新提交独立评审。Phase 1.5 Observability 和 Phase 2 Evidence 均未启动。**
+**Phase 1 持久化基础设施与本轮 DataX 接入架构分别通过独立 Review。本轮仅修订文档，等待负责人验收。Phase 1.5 Observability 和 Phase 2 Evidence 均未启动。**
 
 |阶段|状态与依据|
 |---|---|
 |Phase 0|[1606fd23c27454f84390060a4a697b480070ff46](reviews/phase-00.md) 已通过独立 Review，PASS_WITH_COMMENTS，无 P0|
 |Phase 0.1|[e09b694588cab56ce38d7bf143714a112062f8ac](reviews/phase-00.1.md) GPT 独立架构 Review 通过，无新增 P0、P1。负责人确认 ADR 0002 并授权 Phase 1|
 |Phase 1|[be3b706e81aa9f2c8ef307b12eef02fc95081e61](reviews/phase-01.md) 外部 GPT 独立 Review 获 PASS_WITH_COMMENTS。按 [ADR 0003](adr/0003-persistence.md) 实现连接池、事务、空迁移与隔离测试|
-|本轮架构修订|负责人确认 [ADR 0004](adr/0004-datax-evidence.md) 的数据接入与 Evidence 分工。已更新架构图、消费约束、开发规范与验收路线。没有修改代码、测试、迁移、依赖或 CI|
+|本轮架构修订|[6b87792ad4f84e07b6751bb1356df8646a4fc43e](reviews/phase-01-datax.md) 独立 Review 获 PASS，无新增 P0、P1、P2。按负责人确认的 [ADR 0004](adr/0004-datax-evidence.md) 更新架构图、消费约束、开发规范与验收路线。没有修改代码、测试、迁移、依赖或 CI|
 
 ## 本轮设计与未验证事项
 
@@ -29,6 +29,6 @@
 
 ## 本轮交接
 
-在未安装 DataX 的隔离副本中，Python 3.12.13 与 uv 0.11.32 离线执行锁定安装、Ruff 检查和格式检查，13 项现有单元测试通过。该结果只覆盖已有工程，提交对应的 CI 另查 GitHub Actions。
+在未安装 DataX 的隔离副本中，Python 3.12.13 与 uv 0.11.32 离线执行锁定安装、Ruff 检查和格式检查，13 项现有单元测试通过。独立复验与 CI 依据见[架构修订评审记录](reviews/phase-01-datax.md)。
 
-独立 Reviewer 须按新提交检查完整差异是否限于 Markdown、V2 旧复用条款是否被正确替代、依赖图与时点、质量、撤权、版本、变更处理是否符合 DataX 契约。原 Phase 1 评审结论不覆盖新设计。业务迁移、生产权限、共机容量和 MySQL 放置仍未验证。评审通过后等待负责人明确授权。
+评审结论按各自 SHA 留档。业务迁移、生产权限、共机容量和 MySQL 放置仍未验证。下一阶段须另获负责人明确授权。
