@@ -6,7 +6,9 @@
 
 [首审](reviews/phase-02.md)针对 [e1df462364f1278c8d860c881e1ff28bbc67a99c](https://github.com/lulu-cloud/AgentX/commit/e1df462364f1278c8d860c881e1ff28bbc67a99c) 给出 CHANGES_REQUESTED，P0 为 0，P1 为 2，P2 为 4。[首审提交 CI](https://github.com/lulu-cloud/AgentX/actions/runs/51814944892/job/160188348962)通过 237 项离线测试及 MySQL 8.4.13 的 16 项集成。
 
-首轮修复已完成开发自测，**等待独立复审**。异常模型回执不再污染业务历史，复核范围覆盖最新评估实际读过的材料，同批待处理事件也体现在旧判断中。另修正空指标输入、未采纳转载展开、互相矛盾的 HTTP 完成状态和未采纳时的业务分类。非编辑隔离安装与 274 项离线测试、Ruff 两项通过，真实隔离 MySQL 8.4.13 增加无效模型回执跨连接验证，共 17 项通过。
+**独立复审 PASS 仅覆盖实现提交 [56527de7d365ca494895a45f63ff35bb9a7993ea](https://github.com/lulu-cloud/AgentX/commit/56527de7d365ca494895a45f63ff35bb9a7993ea)。** [复审记录](reviews/phase-02.md)确认首审 2 项 P1、4 项 P2 全部关闭，新增 P0、P1、P2 均为 0。[该提交 CI](https://github.com/lulu-cloud/AgentX/actions/runs/51816372975/job/160192919270) 通过 Ruff 两项检查、274 项离线测试及 MySQL 8.4.13 的 17 项集成。当前归档提交仍须独立复核，第三轮等待负责人验收。
+
+异常模型回执不再污染业务历史，复核范围覆盖最新评估实际读过的材料，同批待处理事件也体现在旧判断中。整组输入都视为可能的依据，可能多提示复查。另修正空指标输入、未采纳转载展开、互相矛盾的 HTTP 完成状态和未采纳时的业务分类。独立 Reviewer 在本地使用内存库，开发方与总协调另各自在临时 MySQL 空库验证。未调用真实模型。
 
 ## 第三轮首审提交的交付与开发自测
 

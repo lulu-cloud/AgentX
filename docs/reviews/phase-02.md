@@ -32,7 +32,7 @@ HTTP 替身同时返回 `status=completed` 和非空 `incomplete_details`，其�
 
 只看 `orders`，模型返回 `irrelevant` 和空 claim。库中没有新增证据，只有无关缺口。[原校验](https://github.com/lulu-cloud/AgentX/blob/e1df462364f1278c8d860c881e1ff28bbc67a99c/src/agentx/evidence/reasoning.py#L120-L132)和登记却都输出 ok 与 accepted。
 
-## 首轮修复 · 开发自测，待独立复审
+## 首轮修复 · 开发自测
 
 开发者先在原实现复现上述六项。以下结果描述实现与自测，不能替代独立复审。
 
@@ -46,3 +46,21 @@ HTTP 替身同时返回 `status=completed` 和非空 `incomplete_details`，其�
 |P2-04|[业务分类](../../src/agentx/evidence/records.py)同时用于校验与入档，区分无关、不足、混合、全采纳和无新候选。响应漏掉指定材料时仍拒绝。用[业务回归](../../tests/test_evidence.py)核对 JSON 和 SDK Span|
 
 离线锁定非编辑安装通过 274 项测试和 Ruff 两项检查。安装内容与源模块逐字相同，未安装 DataX。两条演示在网络和外部进程受阻的审计环境通过。隔离 MySQL 8.4.13 空库 17 项通过，临时实例与数据已清理。未触碰真实模型、V2 或生产库。
+
+## 第一次独立复审 · 通过
+
+**评审提交**　[56527de7d365ca494895a45f63ff35bb9a7993ea](https://github.com/lulu-cloud/AgentX/commit/56527de7d365ca494895a45f63ff35bb9a7993ea)。独立 Reviewer 检查了相对[首审版的 18 个文件](https://github.com/lulu-cloud/AgentX/compare/e1df462364f1278c8d860c881e1ff28bbc67a99c...56527de7d365ca494895a45f63ff35bb9a7993ea)和相对[第二轮验收版的累计 45 个文件](https://github.com/lulu-cloud/AgentX/compare/1e86e36a018892111c0e05660de0aea36c0d6b5a...56527de7d365ca494895a45f63ff35bb9a7993ea)。
+
+**结论**　PASS。首审 2 项 P1、4 项 P2 全部关闭，新增 P0、P1、P2 均为 0。
+
+|编号|独立 Reviewer 的复验结果|
+|---|---|
+|P1-01、P2-03|24 组无效 Provider 回执和 19 组矛盾的 HTTP 响应均受控拒绝，保留可信的 37 个输入和 12 个输出 token。旧历史仍可读，同键不重发|
+|P1-02|7 类材料事件在同批和后续批次共 14 组。撤回补库材料会触发关联评估复核。仅重评 H1 后，H2 仍待查。按整组输入检查可能多提示复核|
+|P2-01|原有 1,563 个和新增 1,056 个导出变体均返回 Rejected，没有再泄漏下标异常|
+|P2-02|4 组转载展开与撤权检查通过，未采纳的转载不能借同源关系展开|
+|P2-04|27 组业务判定分别核对 JSON 与 SDK Span，登记成功可以与材料无关或不足同时成立|
+
+独立 Reviewer 另核对 20 个安装模块、183 个链接，通过 Ruff 静态和格式检查、274 项离线测试与 3 条演示命令。本地使用内存库，并核对[同一提交的 GitHub Actions 作业](https://github.com/lulu-cloud/AgentX/actions/runs/51816372975/job/160192919270)，确认 274 项离线测试和 MySQL 8.4.13 的 17 项集成通过。开发方与总协调另各自运行临时隔离 MySQL。未调用真实模型，语义效果与实际费用仍未验证。
+
+本次 PASS 只覆盖上述实现提交。归档提交仍须独立复核，第三轮等待负责人验收。未进入 Phase 3。
