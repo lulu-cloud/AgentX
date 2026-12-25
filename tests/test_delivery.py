@@ -304,3 +304,139 @@ async def test_self_cancelled_exporter_has_a_deadline_even_before_close_starts()
     assert result == 42 and sink.closed
     assert obs.stats.close_errors >= 1 and obs.stats.dropped == 2
     assert set(asyncio.all_tasks()) == before
+
+
+@pytest.mark.parametrize("export_ms", [50, 60, 70, 150])
+async def test_request_cleanup_holds_lock_until_released_when_deadlines_overlap(export_ms):
+    entered = asyncio.Event()
+    lock = asyncio.Lock()
+
+    class Request(MemoryExporter):
+        calls = 0
+
+        async def export(self, spans):
+            self.calls += 1
+            await lock.acquire()
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.015)
+                lock.release()
+
+    sink = Request()
+    before = set(asyncio.all_tasks())
+    settings = Settings(trace_export_timeout_ms=export_ms, trace_close_timeout_ms=100)
+    async with Observability(settings, stream=StringIO(), exporter=sink) as obs:
+        with obs.span("query_data"):
+            result = 42
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        # Drain is capped at 60 ms. No new request should start after that point.
+        with obs.span("validate_result"):
+            assert result == 42
+    assert sink.closed and sink.calls == 1
+    assert not lock.locked()
+    assert obs.stats.dropped + obs.stats.export_timeouts == 2
+    assert set(asyncio.all_tasks()) == before
+
+
+@pytest.mark.parametrize("export_ms", [10, 20])
+async def test_export_timeout_does_not_recancel_an_already_cancelling_request(export_ms):
+    entered = asyncio.Event()
+    lock = asyncio.Lock()
+
+    class SelfCancelling(MemoryExporter):
+        async def export(self, spans):
+            await lock.acquire()
+            entered.set()
+            asyncio.current_task().cancel()
+            try:
+                await asyncio.sleep(0)
+            finally:
+                await asyncio.sleep(0.015)
+                lock.release()
+
+    sink = SelfCancelling()
+    settings = Settings(trace_export_timeout_ms=export_ms, trace_close_timeout_ms=100)
+    async with Observability(settings, stream=StringIO(), exporter=sink) as obs:
+        with obs.span("query_data"):
+            result = 42
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        await asyncio.sleep(0.035)
+    assert result == 42 and sink.closed and not lock.locked()
+    assert obs.stats.dropped == 1
+
+
+async def test_timeout_cancellation_is_consumed_before_next_request():
+    counts = []
+
+    class TwoCalls(MemoryExporter):
+        async def export(self, spans):
+            counts.append(asyncio.current_task().cancelling())
+            if len(counts) == 1:
+                await asyncio.Event().wait()
+            return await super().export(spans)
+
+    sink = TwoCalls()
+    settings = Settings(trace_export_timeout_ms=10)
+    async with Observability(settings, stream=StringIO(), exporter=sink) as obs:
+        with obs.span("query_data"):
+            pass
+        with obs.span("validate_result"):
+            pass
+    assert counts == [0, 0] and sink.closed
+    assert obs.stats.export_timeouts == obs.stats.exported == 1
+
+
+async def test_close_starting_inside_timed_out_cleanup_never_rearms_cancellation():
+    cleaning = asyncio.Event()
+    lock = asyncio.Lock()
+
+    class Finishing(MemoryExporter):
+        async def export(self, spans):
+            await lock.acquire()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                # The first timer has fired. Cleanup outlives the 60 ms drain window.
+                await asyncio.sleep(0.070)
+                lock.release()
+
+    sink = Finishing()
+    settings = Settings(trace_export_timeout_ms=10, trace_close_timeout_ms=100)
+    async with Observability(settings, stream=StringIO(), exporter=sink) as obs:
+        with obs.span("query_data"):
+            pass
+        await asyncio.wait_for(cleaning.wait(), timeout=1)
+    assert sink.closed and not lock.locked()
+    assert obs.stats.export_timeouts == 1 and not obs.stats.close_errors
+
+
+async def test_queued_requests_obey_the_same_drain_deadline():
+    lock = asyncio.Lock()
+
+    class Drain(MemoryExporter):
+        calls = 0
+
+        async def export(self, spans):
+            self.calls += 1
+            if self.calls == 1:
+                return await super().export(spans)
+            await lock.acquire()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.005)
+                lock.release()
+
+    sink = Drain()
+    settings = Settings(trace_export_timeout_ms=5000, trace_close_timeout_ms=100)
+    async with Observability(settings, stream=StringIO(), exporter=sink) as obs:
+        for i in range(1, 5):
+            with obs.span("fake_tool", task_id=i):
+                pass
+        # All four spans are queued when the owner starts closing.
+        assert not sink.calls
+    assert sink.closed and not lock.locked() and sink.calls == 2
+    assert obs.stats.exported == 1 and obs.stats.dropped == 3

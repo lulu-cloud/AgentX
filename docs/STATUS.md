@@ -1,6 +1,6 @@
 # AgentX 当前进度 · 2026-12-25
 
-**第一轮已由负责人正式验收。第二轮授权止于 Phase 1.5 Observability，[首轮独立 Review](reviews/phase-01.5.md) 要求修复。修复已通过开发自测，等待独立复审。Phase 2 Evidence 未启动。**
+**第一轮已由负责人正式验收。第二轮授权止于 Phase 1.5 Observability，[首轮独立 Review 和第一次复审](reviews/phase-01.5.md) 均要求修复。第二次修复已通过开发自测，等待独立复审。Phase 2 Evidence 未启动。**
 
 |阶段|状态与依据|
 |---|---|
@@ -9,7 +9,7 @@
 |Phase 1|[be3b706e81aa9f2c8ef307b12eef02fc95081e61](reviews/phase-01.md) 外部 GPT 独立 Review 获 PASS_WITH_COMMENTS。按 [ADR 0003](adr/0003-persistence.md) 实现连接池、事务、空迁移与隔离测试|
 |第一轮架构修订|[6b87792ad4f84e07b6751bb1356df8646a4fc43e](reviews/phase-01-datax.md) 独立 Review 获 PASS，无新增 P0、P1、P2。按负责人确认的 [ADR 0004](adr/0004-datax-evidence.md) 更新架构图、消费约束、开发规范与验收路线。没有修改代码、测试、迁移、依赖或 CI|
 |第一轮验收|[2bc472b1de21bbbefaa2263c14107b0cc84d9092](https://github.com/lulu-cloud/AgentX/commit/2bc472b1de21bbbefaa2263c14107b0cc84d9092) 归档后独立复审 PASS。负责人确认已阅读、理解并正式验收，授权本轮 Phase 1.5|
-|Phase 1.5|按 [ADR 0005](adr/0005-observability.md) 实现 JSON 日志和 OpenTelemetry 调用链，新增[合成 Demo](../src/agentx/demo.py)、有界内存导出、关闭与隔离测试。[07aefdddde3da88d996ca755562a9c421188cda3](reviews/phase-01.5.md) 获 CHANGES_REQUESTED，P1 一项、P2 两项|
+|Phase 1.5|按 [ADR 0005](adr/0005-observability.md) 实现 JSON 日志和 OpenTelemetry 调用链，新增[合成 Demo](../src/agentx/demo.py)、有界内存导出、关闭与隔离测试。[07aefdddde3da88d996ca755562a9c421188cda3](reviews/phase-01.5.md) 首轮 P1 一项、P2 两项。[e6cab4a7a42ef1500244ac4661628a898212aba6](reviews/phase-01.5.md) 第一次复审新增 P1-02|
 
 ## 本轮实现与验证
 
@@ -17,8 +17,9 @@
 - Python 3.12 与 uv 0.11.32。新增 OpenTelemetry API、SDK 1.46.2，语义约定包由 SDK 引入。uv 的非编辑构建缓存纳入模块源码和 README。首轮实现自测通过锁定安装、Ruff 检查、格式检查和 56 项本地测试，包含原有持久化单测。隔离副本离线非编辑安装后同样通过。移除开发依赖后核对各模块与源码一致，安装环境无 DataX。用 Python 审计钩子阻止网络及外部子进程，给定合成 OTLP 环境变量仍能完成 Demo，未触发阻止。
 - 开发与协调复测发现，调用方在导出等待时取消关闭，原实现可能遗留等待 shutdown 的任务。首轮实现以 finally 处理，此次改为在原截止内等待，清理后重新抛出调用方取消。回归覆盖 40 毫秒预算、双重阻塞及任务和线程回收。拒绝同步导出器。第三方协程若吞掉取消，关闭仅能停止等待，该协程仍可能存活至自行退出。
 - [P2-09](reviews/phase-01.md) 已增加显式本机隔离确认、Context 元数据与环境覆盖核验、默认 Unix 套接字限制，并将所有命令锁定该端点。16 项替身测试覆盖拒绝和正常调用路径。本机未安装 Docker，未连接 MySQL。[首轮实现 CI](https://github.com/lulu-cloud/AgentX/actions/runs/51740090484/job/159948732210) 通过 56 项测试和原有 8 项 MySQL 8.4.13 集成测试。
-- [本阶段独立评审](reviews/phase-01.5.md)另发现慢 shutdown 的异步清理可能被二次取消，以及并行关闭提前返回。修复为在总预算内提早请求取消、等待异步清理，并发调用者共享同一个完成信号。另补导出器自取消、提前进入关闭的超时保护。已通过 62 项开发测试。OTel SDK 1.46.2 仍会按 Provider 注册弱引用 fork 回调，每个事件循环应复用一个长期实例。后续升级 SDK 时复核。
-- 复审重点为慢关闭与调用方取消同时出现时的资源释放、并行关闭及 SDK 生命周期限制。当前日志流限受信快速本地写入，异步适配器需配合取消。未部署观测后端、接通 OTLP 或建设 Metrics 平台。未调用真实模型，未实现后续业务模块或评测项目。
+- [本阶段独立评审](reviews/phase-01.5.md)另发现慢 shutdown 的异步清理可能被二次取消，以及并行关闭提前返回。修复为在总预算内提早请求取消、等待异步清理，并发调用者共享同一个完成信号。另补导出器自取消、提前进入关闭的超时保护。[第一次修复 CI](https://github.com/lulu-cloud/AgentX/actions/runs/51740804102/job/159951017873) 通过 62 项测试和 8 项 MySQL 集成测试。OTel SDK 1.46.2 仍会按 Provider 注册弱引用 fork 回调，每个事件循环应复用一个长期实例。后续升级 SDK 时复核。
+- 第一次独立复审已复验 P1-01 和 P2-01，另发现单次导出超时与关闭排空可能连续两次取消，导致导出器已关闭但单个请求持有的锁未释放（P1-02）。已改为每次请求只设一个定时器，按较早截止取消，保留异步清理机会。71 项开发测试通过。复审重点为各种取消次序下的真实资源释放、队尾丢弃和下一次调用的取消计数。
+- 当前日志流限受信快速本地写入，异步适配器需配合取消。未部署观测后端、接通 OTLP 或建设 Metrics 平台。未调用真实模型，未实现后续业务模块或评测项目。
 
 ## 既有设计与未验证事项
 

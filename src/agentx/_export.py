@@ -62,6 +62,35 @@ class Diagnostics:
     log_errors: int = 0
 
 
+class _Deadline:
+    """One timer per adapter call. Never cancel a request twice during async cleanup."""
+
+    def __init__(self, task: asyncio.Task, when: float):
+        self._task = task
+        self._baseline = task.cancelling()
+        self._timer = task.get_loop().call_at(when, self._expire, context=Context())
+        self.expired = False
+
+    def shorten(self, when: float) -> None:
+        # The timer may have fired while the request is still releasing resources.
+        if self._timer is not None and self._timer.when() > when:
+            self._timer.cancel()
+            self._timer = self._task.get_loop().call_at(when, self._expire, context=Context())
+
+    def _expire(self) -> None:
+        self._timer = None
+        if self._task.cancelling() <= self._baseline:
+            self.expired = self._task.cancel()
+
+    def finish(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+        if self.expired:
+            # Only consume the cancellation issued here. The next operation shares
+            # this worker, but it must not inherit a timeout from this request.
+            self._task.uncancel()
+
+
 class Delivery:
     def __init__(self, exporter: AsyncSpanExporter, settings: Settings, stats: Diagnostics):
         self._exporter = exporter
@@ -70,7 +99,9 @@ class Delivery:
         self._close_timeout = settings.trace_close_timeout_ms / 1000
         self._queue: deque[ReadableSpan] = deque(maxlen=settings.trace_queue_capacity)
         self._wake = asyncio.Event()
-        self._closing = self._in_shutdown = False
+        self._closing = False
+        self._drain_until = float("inf")
+        self._active: _Deadline | None = None
         self._shutdown_deadline: float | None = None
         self._loop = asyncio.get_running_loop()
         # Do not copy ambient baggage, user context, or an active business scope.
@@ -96,29 +127,45 @@ class Delivery:
             self._stats.dropped += 1
 
     async def _send(self, span: ReadableSpan) -> None:
+        request_until = self._loop.time() + self._timeout
+        budget = _Deadline(self._worker, min(request_until, self._drain_until))
+        self._active = budget
+        success = timed_out = False
         try:
-            async with asyncio.timeout(self._timeout) as budget:
-                success = await self._exporter.export((span,))
-            if budget.expired():
-                self._stats.export_timeouts += 1
-            elif success is True:
-                self._stats.exported += 1
-            else:
-                self._stats.export_errors += 1
+            success = await self._exporter.export((span,))
         except TimeoutError:
+            timed_out = True
+        except (asyncio.CancelledError, Exception):
+            # The deadline and the adapter can both raise CancelledError. Check the
+            # outstanding cancellation count after removing our own request below.
+            pass
+        finally:
+            budget.finish()
+            self._active = None
+        if self._worker.cancelling():
+            self._stats.dropped += 1
+            raise asyncio.CancelledError
+        if budget.expired and self._drain_until <= request_until:
+            self._stats.close_errors += 1
+            self._stats.dropped += 1
+        elif budget.expired or timed_out:
             self._stats.export_timeouts += 1
-        except asyncio.CancelledError:
-            if self._worker.cancelling():
-                self._stats.dropped += 1
-                raise
+        elif success is True:
+            self._stats.exported += 1
+        else:
             self._stats.export_errors += 1
-        except Exception:
-            self._stats.export_errors += 1
+
+    def _drop_tail(self) -> None:
+        self._stats.dropped += len(self._queue)
+        self._queue.clear()
 
     async def _run(self) -> None:
         try:
             while True:
                 if self._queue:
+                    if self._loop.time() >= self._drain_until:
+                        self._stats.close_errors += 1
+                        return
                     await self._send(self._queue.popleft())
                 elif self._closing:
                     return
@@ -128,30 +175,33 @@ class Delivery:
         finally:
             # A self-cancelling adapter may end the consumer before the owner closes.
             self._closing = True
-            self._stats.dropped += len(self._queue)
-            self._queue.clear()
-            self._in_shutdown = True
+            self._drop_tail()
+            stop = self._shutdown_deadline
+            if stop is None:
+                stop = self._loop.time() + self._close_timeout * 0.8
+            budget = _Deadline(self._worker, stop)
             try:
-                # Cancel slow shutdown *before* the caller's deadline. The adapter can
-                # then await cleanup in finally without being cancelled a second time.
-                stop = self._shutdown_deadline
-                if stop is None:
-                    stop = self._loop.time() + self._close_timeout * 0.8
-                async with asyncio.timeout_at(stop):
-                    await self._exporter.shutdown()
+                await self._exporter.shutdown()
             except (asyncio.CancelledError, Exception):
                 self._stats.close_errors += 1
+            else:
+                if budget.expired:
+                    self._stats.close_errors += 1
+            finally:
+                budget.finish()
 
     async def close(self) -> None:
         """Use one absolute deadline. Reserve time for shutdown and its async cleanup."""
         start = self._loop.time()
-        drain_until = start + self._close_timeout * 0.6
+        self._drain_until = start + self._close_timeout * 0.6
         self._shutdown_deadline = start + self._close_timeout * 0.8
         deadline = start + self._close_timeout
         self._closing = True
+        if self._active is not None:
+            self._active.shorten(self._drain_until)
         self._wake.set()
         cancelled = None
-        for until in (drain_until, deadline):
+        for until in (self._drain_until, deadline):
             while not self._worker.done() and (remaining := until - self._loop.time()) > 0:
                 try:
                     await asyncio.wait({self._worker}, timeout=remaining)
@@ -161,11 +211,9 @@ class Delivery:
                     cancelled = exc
             if self._worker.done():
                 break
-            if until == drain_until and not self._in_shutdown:
+            if self._queue:
                 self._stats.close_errors += 1
-                self._stats.dropped += len(self._queue)
-                self._queue.clear()
-                self._worker.cancel()
+                self._drop_tail()
         if not self._worker.done():
             # A foreign coroutine can suppress cancellation. Stop waiting at the limit.
             self._stats.close_errors += 1
