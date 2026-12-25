@@ -1,6 +1,6 @@
 # 分阶段路线
 
-每个阶段可以拆成多个独立任务。以下列出直接前置条件，前置阶段的全部约束继续有效。进入下一阶段还需独立 Review 通过及负责人明确下达任务。评审编号见 [Phase 0](reviews/phase-00.md)、[Phase 0.1](reviews/phase-00.1.md) 和 [Phase 1](reviews/phase-01.md) 记录。
+每个阶段可以拆成多个独立任务。以下列出直接前置条件，前置阶段的全部约束继续有效。进入下一阶段还需独立 Review 通过及负责人明确下达任务。评审编号见 [Phase 0](reviews/phase-00.md)、[Phase 0.1](reviews/phase-00.1.md)、[Phase 1](reviews/phase-01.md) 和 [Phase 1.5](reviews/phase-01.5.md) 记录。
 
 **当前授权止于 Phase 1.5 Observability。** 第一轮 [DataX 接入设计](adr/0004-datax-evidence.md) 已验收。Phase 2 Evidence 未启动。独立评测项目暂缓。
 

@@ -201,3 +201,106 @@ async def test_sync_exporter_is_never_started_on_the_business_loop():
             answer = 42
     assert answer == 42 and obs.stats.export_errors == 1
     assert json.loads(stream.getvalue())["result"] == "ok"
+
+
+@pytest.mark.parametrize("blocked_export", [False, True])
+async def test_async_cleanup_finishes_before_context_exit_even_if_shutdown_stalls(
+    blocked_export,
+):
+    class NeedsCleanup(MemoryExporter):
+        async def export(self, spans):
+            if blocked_export:
+                await asyncio.Event().wait()
+            return True
+
+        async def shutdown(self):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.001)
+                await super().shutdown()
+
+    sink = NeedsCleanup()
+    before = set(asyncio.all_tasks())
+    settings = Settings(trace_export_timeout_ms=5000, trace_close_timeout_ms=80)
+    async with asyncio.timeout(1):
+        async with Observability(settings, stream=StringIO(), exporter=sink) as obs:
+            with obs.span("query_data"):
+                answer = 42
+        assert answer == 42 and sink.closed
+        assert set(asyncio.all_tasks()) == before
+    assert obs.stats.close_errors >= 1 and obs.stats.dropped == int(blocked_export)
+
+
+@pytest.mark.parametrize("cancel", ["leader", "follower", "neither"])
+async def test_concurrent_close_waits_for_one_shutdown_and_isolates_cancellation(cancel):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Paused(MemoryExporter):
+        shutdown_calls = 0
+
+        async def shutdown(self):
+            self.shutdown_calls += 1
+            entered.set()
+            await release.wait()
+            await super().shutdown()
+
+    sink = Paused()
+    obs = Observability(Settings(), stream=StringIO(), exporter=sink).start()
+    async with asyncio.timeout(2):
+        leader = asyncio.create_task(obs.close())
+        await entered.wait()
+        follower = asyncio.create_task(obs.close())
+        await asyncio.sleep(0)
+        try:
+            assert not leader.done() and not follower.done() and not sink.closed
+            if cancel == "leader":
+                leader.cancel()
+                await asyncio.sleep(0)
+                assert not follower.done()
+            elif cancel == "follower":
+                follower.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await follower
+                assert not leader.done()
+        finally:
+            release.set()
+        results = await asyncio.gather(leader, follower, return_exceptions=True)
+    for name, result in zip(("leader", "follower"), results, strict=True):
+        if name == cancel:
+            assert isinstance(result, asyncio.CancelledError)
+        else:
+            assert result is None
+    assert sink.closed and sink.shutdown_calls == 1
+    assert obs.stats.close_errors == 0
+
+
+async def test_self_cancelled_exporter_has_a_deadline_even_before_close_starts():
+    entered = asyncio.Event()
+
+    class SelfCancelling(MemoryExporter):
+        async def export(self, spans):
+            asyncio.current_task().cancel()
+            await asyncio.sleep(0)
+
+        async def shutdown(self):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.001)
+                await super().shutdown()
+
+    sink = SelfCancelling()
+    before = set(asyncio.all_tasks())
+    settings = Settings(trace_close_timeout_ms=80)
+    async with Observability(settings, stream=StringIO(), exporter=sink) as obs:
+        with obs.span("query_data"):
+            result = 42
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        # No spans may be stranded in the queue once the consumer starts shutdown.
+        with obs.span("validate_result"):
+            assert result == 42
+    assert result == 42 and sink.closed
+    assert obs.stats.close_errors >= 1 and obs.stats.dropped == 2
+    assert set(asyncio.all_tasks()) == before

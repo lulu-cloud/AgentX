@@ -47,7 +47,7 @@ async def example():
 asyncio.run(example())
 ```
 
-用 `uv run --locked python` 运行，在默认配置下按完成顺序打印 `['query_data', 'research.run']`。标准 JSON 日志默认写入 stderr，Demo 显式改为 stdout。应用入口持有实例，先等待业务任务退出，再关闭实例。重入使用相同实例，关闭后新作用域无操作。超时控制应放在要观察的作用域内部，在作用域外处理异常。
+用 `uv run --locked python` 运行，在默认配置下按完成顺序打印 `['query_data', 'research.run']`。标准 JSON 日志默认写入 stderr，Demo 显式改为 stdout。**由应用入口在每个事件循环中创建并复用一个长生命周期实例，不要每个任务新建。** 在支持 register_at_fork 的平台，当前 OTel SDK 1.46.2 每建一个 TracerProvider 都会注册一个进程级回调，关闭实例不会撤销该回调。先等业务任务结束，再关闭实例。重入使用相同实例，并发关闭共享同一次清理，关闭后新作用域无操作。超时控制应放在要观察的作用域内部，在作用域外处理异常。
 
 [配置模板](.env.example)列出允许的环境变量。默认级别 INFO，队列 64 项，单次导出 250 毫秒，关闭总预算 1000 毫秒。未传 Exporter 时没有导出队列或后台任务。只有显式传入的非阻塞、可取消异步适配器可接收 Span。当前不含远程传输。禁止传入私密数据作为编号、操作或用量，新增操作需在代码白名单登记。详细约束见 [ADR 0005](docs/adr/0005-observability.md)。
 

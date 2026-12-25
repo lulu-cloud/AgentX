@@ -112,6 +112,7 @@ class Observability:
         self._delivery: Delivery | None = None
         self._entries = 0
         self._closed = False
+        self._close_finished = asyncio.Event()
         self.stats = Diagnostics()
 
     def start(self) -> Observability:
@@ -150,19 +151,24 @@ class Observability:
 
     async def close(self) -> None:
         if self._closed:
+            # Cancelling a follower only cancels its own wait.
+            await self._close_finished.wait()
             return
         self._closed = True
-        if self._logger is not None:
-            for handler in self._logger.handlers[:]:
-                self._logger.removeHandler(handler)
-                handler.close()
-        if self._tracing is not None:
-            try:
-                self._tracing.shutdown()
-            except Exception:
-                self.stats.trace_errors += 1
-        if self._delivery is not None:
-            await self._delivery.close()
+        try:
+            if self._logger is not None:
+                for handler in self._logger.handlers[:]:
+                    self._logger.removeHandler(handler)
+                    handler.close()
+            if self._tracing is not None:
+                try:
+                    self._tracing.shutdown()
+                except Exception:
+                    self.stats.trace_errors += 1
+            if self._delivery is not None:
+                await self._delivery.close()
+        finally:
+            self._close_finished.set()
 
     @contextmanager
     def span(
