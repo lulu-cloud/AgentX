@@ -142,9 +142,15 @@ class Delivery:
         finally:
             budget.finish()
             self._active = None
-        if self._worker.cancelling():
+        # In 3.12, a cancellation requested just before return can still be pending
+        # even when cancelling() is zero. Deliver it before the next call or shutdown.
+        try:
+            await asyncio.sleep(0)
+            if self._worker.cancelling():
+                raise asyncio.CancelledError
+        except asyncio.CancelledError:
             self._stats.dropped += 1
-            raise asyncio.CancelledError
+            raise
         if budget.expired and self._drain_until <= request_until:
             self._stats.close_errors += 1
             self._stats.dropped += 1

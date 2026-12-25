@@ -140,7 +140,7 @@ async def test_bound_shutdown_leaves_no_cooperative_workers(stage):
 
 
 async def test_cancellation_resistant_adapter_cannot_extend_the_callers_deadline():
-    entered, release = asyncio.Event(), asyncio.Event()
+    entered, release, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     class Resistant(MemoryExporter):
         async def export(self, spans):
@@ -151,6 +151,10 @@ async def test_cancellation_resistant_adapter_cannot_extend_the_callers_deadline
                 except asyncio.CancelledError:
                     continue
             return False
+
+        async def shutdown(self):
+            await super().shutdown()
+            stopped.set()
 
     sink = Resistant()
     before = set(asyncio.all_tasks())
@@ -169,7 +173,7 @@ async def test_cancellation_resistant_adapter_cannot_extend_the_callers_deadline
     finally:
         # A foreign coroutine that suppresses cancellation must cooperate to actually stop.
         release.set()
-        await asyncio.sleep(0)
+        await asyncio.wait_for(stopped.wait(), timeout=1)
     assert sink.closed and set(asyncio.all_tasks()) == before
 
 
@@ -440,3 +444,49 @@ async def test_queued_requests_obey_the_same_drain_deadline():
         assert not sink.calls
     assert sink.closed and not lock.locked() and sink.calls == 2
     assert obs.stats.exported == 1 and obs.stats.dropped == 3
+
+
+@pytest.mark.parametrize(
+    "outcome", ["success", "failure", "error", "cancel", "yield", "uncancel", "soon"]
+)
+async def test_export_self_cancellation_is_delivered_before_shutdown(outcome):
+    lock = asyncio.Lock()
+
+    class CancelsAtReturn(MemoryExporter):
+        calls = 0
+
+        async def export(self, spans):
+            self.calls += 1
+            await lock.acquire()
+            await asyncio.sleep(0.002)
+            task = asyncio.current_task()
+            if outcome == "soon":
+                asyncio.get_running_loop().call_soon(task.cancel)
+            else:
+                task.cancel()
+            if outcome == "uncancel":
+                task.uncancel()  # Python 3.12 still delivers the scheduled cancellation
+            if outcome == "yield":
+                await asyncio.sleep(0)
+            if outcome == "cancel":
+                raise asyncio.CancelledError
+            if outcome == "error":
+                raise RuntimeError
+            return outcome == "success"
+
+        async def shutdown(self):
+            await asyncio.sleep(0.001)
+            lock.release()
+            await super().shutdown()
+
+    before = set(asyncio.all_tasks())
+    sink = CancelsAtReturn()
+    settings = Settings(trace_close_timeout_ms=100)
+    async with Observability(settings, stream=StringIO(), exporter=sink) as obs:
+        with obs.span("fake_tool"):
+            answer = 42
+        with obs.span("validate_result"):
+            assert answer == 42
+    assert answer == 42 and not lock.locked() and sink.closed
+    assert sink.calls == 1 and obs.stats.dropped == 2 and obs.stats.close_errors == 0
+    assert set(asyncio.all_tasks()) == before
