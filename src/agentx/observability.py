@@ -34,6 +34,13 @@ _MODULES = {
     "validate_result": "agentx.demo",
     "fake_tool": "agentx.demo",
     "export_probe": "agentx.demo",
+    "llm.generate": "agentx.llm",
+    "evidence.read": "agentx.evidence",
+    "evidence.validate": "agentx.evidence",
+    "evidence.register": "agentx.evidence",
+    "evidence.review": "agentx.evidence",
+    "evidence.assess": "agentx.evidence",
+    "evidence.extract": "agentx.evidence",
 }
 _LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40, "CRITICAL": 50}
 _IDS = ("research_id", "run_id", "task_id", "attempt_id", "call_id")
@@ -45,6 +52,7 @@ class Usage:
 
     input_tokens: int | None = None
     output_tokens: int | None = None
+    business_decision: str | None = None
 
 
 @dataclass(slots=True)
@@ -227,6 +235,13 @@ class Observability:
                     count = getattr(usage, name, None)
                     if type(count) is int and 0 <= count < 1 << 31:
                         fields[name] = count
+                decision = getattr(usage, "business_decision", None)
+                if (
+                    operation.startswith("evidence.")
+                    and type(decision) is str
+                    and decision in ("accepted", "rejected", "insufficient", "duplicate")
+                ):
+                    fields["business_decision"] = decision
                 self._finish(operation, frame.span, fields, started_ns + elapsed_ns)
 
     def _finish(self, operation: str, span: Span | None, fields: dict, ended_ns: int) -> None:

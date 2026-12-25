@@ -86,6 +86,12 @@ def test_ci_flow_pins_all_daemon_commands_including_cleanup(monkeypatch):
         return "test-container" if command[2] == "run" else "127.0.0.1:1234"
 
     def run(command, **kwargs):
+        if command[0] == sys.executable:
+            assert command[1:] == ["-m", "alembic", "upgrade", "head"]
+            assert kwargs["env"]["AGENTX_DB_HOST"] == "127.0.0.1"
+            assert kwargs["env"]["AGENTX_DB_PORT"] == "1234"
+            assert "AGENTX_APP_PASSWORD" not in kwargs["env"]
+            return subprocess.CompletedProcess(command, 0)
         commands.append(command)
         return subprocess.CompletedProcess(command, 0)
 
@@ -96,5 +102,5 @@ def test_ci_flow_pins_all_daemon_commands_including_cleanup(monkeypatch):
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(subprocess, "call", lambda *args, **kwargs: 1)
     assert MODULE["main"]() == 1
-    assert [cmd[2] for cmd in commands] == ["run", "exec", "port", "exec", "rm"]
+    assert [cmd[2] for cmd in commands] == ["run", "exec", "port", "exec", "exec", "rm"]
     assert all(cmd[:2] == ["docker", f"--host={HOST}"] for cmd in commands)

@@ -4,7 +4,25 @@ AgentX 是独立的智能体平台，首个应用是股票研究。它要能接�
 
 举个例子。上次研究认为某公司利润增长可能来自一次性收益。新财报发布后，AgentX 应当找回这个疑问，核对利润构成，给出支持或反驳它的原文依据。缺少资料时，保留问题和下一次检查条件。
 
-**Phase 1.5 已提供统一的 JSON 日志和 OpenTelemetry 调用链。** [进度与评审状态](docs/STATUS.md)按阶段记录。原有异步 MySQL 连接、事务和 Alembic 空迁移继续保留。[DataX 接入架构](docs/adr/0004-datax-evidence.md) 仍为设计。尚未实现 Evidence、数据适配器、业务表、真实模型、Agent Runtime 或交易功能。
+**Phase 2 已接入证据提取和评估。** 一条材料可以同时支持一种假设、反对另一种假设。下一季可以重新评估，保留旧判断及原始依据。[当前进度与评审状态](docs/STATUS.md)单列。真实模型适配已经过离线 HTTP 替身测试，未使用真实账号或验证模型效果。
+
+## 两次研究如何共用一套证据
+
+在 AgentX 仓库根目录使用 Python 3.12 和 uv 0.11.32。安装锁定依赖后运行以下命令。默认 Fake Model 只读合成输入，使用临时 SQLite 内存库，不连接网络、Docker 或外部数据库。
+
+```sh
+uv sync --locked
+uv run --locked --offline python -m agentx.evidence_demo
+uv run --locked --offline python -m agentx.evidence_demo --wrong-quote --trace
+```
+
+先看青岚包装的 `orders`。一季报第 7 页第 3 段既有补库又有折价促销，模拟评估支持 H1 需求复苏、反对 H2 盈利改善。次季毛利率回升，H2 对应的判断追加 v2，改为无法确定。收入增长和经营现金流下降的冲突仍在。第二次请求重投后仍有 8 条证据、20 份历史评估。退出即清空内存库。
+
+加 `--wrong-quote` 可以看到错误引用在首次校验时被拒绝，第二次核对通过后才登记。`--trace` 在标准错误输出受控 JSON，校验可以同时出现 `result=ok` 和 `business_decision=rejected`。终端标准输出展示获准的虚构材料。
+
+- [跟着一次业务执行读源码](docs/EVIDENCE.md)包含输入、实际 Prompt、JSON Schema、失败修正、数据库和另获付费授权后才可使用的真实入口。
+- [DataX 四份合成样例回归](tests/test_datax_sample.py)使用固定提供方版本，单独验证旧价 20 与新指标输入 21。运行 `uv run --locked --offline pytest -q tests/test_datax_sample.py`，无需安装 DataX。
+- [持续研究与按需阅读](docs/adr/0007-continuous-research.md)是后续架构。当前没有实时接入、完整研究档案、监测、自动检索、Agent Runtime 或交易能力。
 
 ## 一次模拟研究的日志和 Trace
 
@@ -47,7 +65,7 @@ async def example():
 asyncio.run(example())
 ```
 
-用 `uv run --locked python` 运行，在默认配置下按完成顺序打印 `['query_data', 'research.run']`。标准 JSON 日志默认写入 stderr，Demo 显式改为 stdout。**由应用入口在每个事件循环中创建并复用一个长生命周期实例，不要每个任务新建。** 在支持 register_at_fork 的平台，当前 OTel SDK 1.46.2 每建一个 TracerProvider 都会注册一个进程级回调，关闭实例不会撤销该回调。先等业务任务结束，再关闭实例。重入使用相同实例，并发关闭共享同一次清理，关闭后新作用域无操作。超时控制应放在要观察的作用域内部，在作用域外处理异常。
+用 `uv run --locked python` 运行，在默认配置下按完成顺序打印 `['query_data', 'research.run']`。标准 JSON 日志默认写入 stderr，旧观测 Demo 显式改为 stdout。**由应用入口在每个事件循环中创建并复用一个长生命周期实例，不要每个任务新建。** 在支持 register_at_fork 的平台，当前 OTel SDK 1.46.2 每建一个 TracerProvider 都会注册一个进程级回调，关闭实例不会撤销该回调。先等业务任务结束，再关闭实例。重入使用相同实例，并发关闭共享同一次清理，关闭后新作用域无操作。超时控制应放在要观察的作用域内部，在作用域外处理异常。
 
 [配置模板](.env.example)列出允许的环境变量。默认级别 INFO，队列 64 项，单次导出 250 毫秒，关闭总预算 1000 毫秒。未传 Exporter 时没有导出队列或后台任务。只有显式传入的非阻塞、可取消异步适配器可接收 Span。当前不含远程传输。禁止传入私密数据作为编号、操作或用量，新增操作需在代码白名单登记。详细约束见 [ADR 0005](docs/adr/0005-observability.md)。
 
@@ -72,7 +90,7 @@ uv run --locked python scripts/test_mysql.py --confirm-local-docker
 
 针对 [P2-09](docs/reviews/phase-01.md)，脚本拒绝 Docker Context、Host、Config、证书路径和 TLS Verify 环境覆盖。只检查当前 Context 元数据，要求 default 和 unix:///var/run/docker.sock，拒绝末端软链接或非套接字。所有容器操作固定使用该端点。CI 在 GitHub 托管的一次性 Ubuntu 虚拟机上执行相同检查。自定义 Context 和 Docker Desktop 的链接端点可能被拒绝。
 
-通过检查后，脚本新建一次性 `mysql:8.4` 容器，使用随机密码和本机回环端口，不读取现有数据库目标。它从空库验证升级、回退、再升级。应用账号对目标库只读，事务写入仅限另一个测试库的 `scratch.probe`。脚本结束时删除容器及匿名卷。缺少 Docker 或 MySQL 启动失败会报错。
+通过检查后，脚本新建一次性 `mysql:8.4` 容器，使用随机密码和本机回环端口，不读取现有数据库目标。实际业务库升级到 0002。迁移账号另在空的 migration_trial 库验证升级、回退、再升级及拒绝非空回退。应用账号只能按表读取和追加四张证据表及 `scratch.probe`，不能操作迁移元数据、改写历史或执行 DDL。脚本结束时删除容器及匿名卷。缺少 Docker 或 MySQL 启动失败会报错。
 
 ## 配置与事务
 
@@ -80,7 +98,7 @@ uv run --locked python scripts/test_mysql.py --confirm-local-docker
 
 [持久化模块](src/agentx/persistence.py) 中，`open_database(DatabaseSettings.from_env("app"))` 在异步上下文中提供 Session 工厂。每个并发任务单独使用 `async with sessions.begin()`，正常退出时提交，事务体抛错时回滚。**在事务外捕获超时和异常**，避免提交已失效的事务。先结束任务并归还 Session，再退出外层上下文关闭连接池。
 
-发送 COMMIT 后断连不能推断为回滚。当前基础设施不提供业务幂等回执，恢复语义见 [P2-08](docs/reviews/phase-01.md)。
+发送 COMMIT 后断连不能推断为回滚。Evidence 用原研究号和运行号核对业务回执，已有调用但结果未确认时停止，见 [ADR 0006](docs/adr/0006-evidence.md)。完整档案与 Runtime 恢复仍按 [P2-08](docs/reviews/phase-01.md) 在后续阶段验收。
 
 ## 从哪里继续
 

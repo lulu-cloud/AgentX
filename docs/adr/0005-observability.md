@@ -48,3 +48,7 @@ OpenTelemetry API 与 SDK 由 uv 锁定，使用其 SpanProcessor 与 ReadableSp
 **复用边界。** 每个事件循环由应用入口持有一个长生命周期实例，各任务共用入口。OTel SDK 1.46.2 在支持 os.register_at_fork 的系统上按 TracerProvider 注册进程级弱引用回调。Provider 可回收，已注册回调仍会累积。禁止按任务建实例，不改宿主全局钩子。后续升级 SDK 时重测反复创建、关闭、回收后的回调数量和内存变化。
 
 运行方式见 [README](../../README.md)。验收重点为[字段与并发](../../tests/test_observability.py)、[导出故障及关闭](../../tests/test_delivery.py)和[完整 Demo](../../tests/test_demo.py)。需回退时可关闭观测，业务仍按原流程执行。涉及真实工具、受限证据和外部导出的深度脱敏仍需按 [P2-11](../reviews/phase-01.md) 在 Phase 5 和 8 复验。
+
+## 第三轮补充
+
+[0006](0006-evidence.md) 按负责人补充评审的 P2-01 单列程序执行结果和业务判定。预登记 evidence.read、evidence.extract、evidence.assess、evidence.validate、evidence.register、evidence.review 和 llm.generate。只有证据操作允许增加 business_decision，值限定为 accepted、rejected、insufficient 和 duplicate。JSON 与 SDK Span 同源。原始引用、解释、冲突、模型身份、Prompt、Schema、回执和预算留在受限业务路径。诊断仅使用原有身份、计量与分类白名单。

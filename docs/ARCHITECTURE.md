@@ -4,6 +4,8 @@ AgentX 是独立的智能体平台，股票研究是首个应用。采用 Python
 
 ## 一次研究如何延续到下次
 
+长期对象是 Research State。一个档案可经历多次 Agent Run。每次先读取研究目标、当前观点、假设、证据和反例、未解问题、验证与失效条件，以及获准复用的经验，再选择增量材料。假设从提出、收集证据、验证到发现矛盾，经过补查可以修正、确认或失效。后来的判断可以推翻早先判断，每一步都保留版本和当时依据。
+
 上一次研究留下一个疑问，“利润增长有多少来自一次性收益？” 新财报发布后，系统按版本识别变化，找回这个问题。局部任务分别检查利润表和附注。若附注尚未公开，就记录缺什么、何时再查。等证据齐全后，给出支持或反驳原假设的依据。
 
 假设两个任务都基于第 7 版档案提出修订。第一份提交已生成第 8 版，第二份必须重新检查第 8 版及最新证据。它可以补充遗漏的依据，却不能覆盖别人刚写入的观点。
@@ -21,6 +23,12 @@ flowchart TD
     Reader --> Provider["DataX 查询库或冻结导出"]
     Reader --> ReadPort["受限数据读取接口"]
     Fake --> ReadPort
+    Active["主动研究、用户或普通工具"] --> App
+    Passive["被动复核入口"] --> Monitor["Research Monitor · Phase 3.5"]
+    Monitor --> ReadPort
+    Monitor --> DomainPorts
+    Passive --> App
+    App --> ReadPort
     App --> State["Research State"]
     App --> Evidence["Evidence"]
     App --> Memory["Memory Engineering"]
@@ -38,6 +46,9 @@ flowchart TD
     State --> DomainPorts
     Evidence --> DomainPorts
     Evidence --> ReadPort
+    Evidence --> LLM["统一结构化模型调用"]
+    LLM --> ModelPort["Provider 接口"]
+    Adapters --> ModelPort
     Memory --> DomainPorts
     Bridge["应用层的记忆、证据与审查适配器"] --> Ports
     Bridge --> Memory
@@ -57,9 +68,29 @@ flowchart TD
 - Evidence 声明受限读取接口。组装时按场景选用 DataX 适配器、Fake Provider 或其他领域的提供方。只有具体适配器处理提供方协议。通用 Runtime、Planner、Memory 不依赖股票业务模型、DataX SDK、库表或文件格式，测试替身无需安装 DataX。
 - 外部评估程序在仓库之外消费只读导出，不参与研究决策。DataX 不导入 AgentX，二者均能脱离 XWorkspace 运行。
 
+## Phase 2 已实现的证据路径
+
+`Data` 是原始输入，`Fact` 是确认口径的结构化观测。`Evidence` 表示本研究采纳的材料，保留不可变来源和许可短段。`Hypothesis` 是待验证的假设版本。`Assessment` 描述一条证据对一个假设的关系，记录方向、强度、相关性、可信度、直接性、限制、反例与待查问题。`Conclusion` 汇总多项证据形成判断。本阶段只保留外部问题和结论版本引用。
+
+[EvidenceService](../src/agentx/evidence/service.py) 先核对请求、授权、时点、质量和历史。相同来源位置与版本的材料在含义一致时合并，来源不明时保留不确定性。结构化观测可直接登记。文本经不带当前观点的提取提示词返回候选，逐字核对主体、期间、原句、数值与单位。程序将通过校验的证据、明确选中的旧材料和待验证假设交给评估提示词。复核组合与冲突引用后追加证据、带版本的评估和回执。两次调用都不提供工具执行权。
+
+[ADR 0006](adr/0006-evidence.md) 规定调用预算、权限复验、并发占用、版本保护和异常恢复。只在短事务内写业务数据，模型网络等待不持有事务。`History` 重建本研究的小规模证据历史，依据追加事件分辨撤回、失效、过时、当前无关、补充和更正。旧引用的可访问性另按现行授权判断，关联评估能单独标记需复查。尚无研究档案写入、自动研究循环或全局预算。[本地演示](EVIDENCE.md)和真实适配的离线验证共用业务代码。
+
+## 主动研究与被动复核的边界
+
+[ADR 0007](adr/0007-continuous-research.md) 描述以下目标行为，尚未实现。用户、Agent、Evidence 和普通工具可以主动通过应用层授权适配器读取 DataX。Research Monitor 负责被动入口，订阅经批准的变化条件或复查期限。优先考虑定时轮询与 MySQL 持久化任务，订阅、游标、重复事件合并和中断恢复都要能追踪。无需长期运行模型循环。
+
+L0 只记录检查进度。L1 用程序核对已知变化并提出事实或条件更新。L2 发起局部假设复核。L3 请求全面重研。阈值触发只能证明规则命中。假设是否成立、观点是否变化仍需研究流程判断。程序与 Agent 的变更提案共用版本化写入入口。
+
+## 未来如何按需读文档
+
+DataX 负责文档工程。原件、来源、披露时间、修订、逐页或分区解析质量、目录、语义块、上下文、表格与脚注、原始页位和公共财务事实保留到可追溯的粒度。AgentX 根据研究问题选择材料，应用层把标准查询包装成授权 Tool。结合指标异常先查目录与关键词，再阅读候选段落，必要时取邻段、指定表格或原始页。关键词只提供候选。保留来源、限定语和反例，按预算去重与裁剪，证据不足时允许停止。低质量页面将来另行控制多模态访问。
+
+当前只读取预选的短段，能报告上下文缺口，不能自动扩读或检索 PDF。候选查询、成本边界和两端职责见 [ADR 0007](adr/0007-continuous-research.md)。未来跨机优先考虑轻量 HTTP + JSON 批量查询。没有引入向量数据库、MQ、通用指标引擎或独立检索服务。
+
 ## 如何看清一次执行
 
-图中虚线是后续模块使用统一观测入口的设计。本轮只有[合成 Demo](../src/agentx/demo.py) 和测试执行这条路径。一次研究可跨多次运行与多条 Trace。在单次运行中，按 research_id、run_id、task_id、attempt_id、call_id 关联业务。每个技术根由 SDK 生成 trace_id，每一步有独立 span_id。重试保留任务编号，更新尝试与调用编号，记录 retry_of。
+图中虚线表示统一观测入口。[合成观测 Demo](../src/agentx/demo.py) 和 Evidence 已接入。一次研究可跨多次运行与多条 Trace。按需用 research_id、run_id、task_id、attempt_id、call_id 关联。每个技术根由 SDK 生成 trace_id，每一步有独立 span_id。重试保留已有任务编号，更新尝试与调用编号，记录 retry_of。校验正常执行却拒绝错误引用时，`result=ok` 与 `business_decision=rejected` 同时出现。日志和 Span 不保留原句、提示词、模型解释、业务回执或密钥。
 
 入口在一个 asyncio 循环中显式打开 [Observability](../src/agentx/observability.py)，向调用方传入实例。每个作用域退出时用单调时钟计算耗时，以受控字段记录正常、失败、超时或取消。业务在作用域外处理异常。JSON 用于单步排查，私有 OpenTelemetry Provider 负责父子关系。默认不导出，显式接入内存 Exporter 后以有界队列异步传递。操作范围、字段限制和关闭代价见 [ADR 0005](adr/0005-observability.md)。
 
@@ -94,6 +125,7 @@ flowchart TD
 |Evidence|登记实际研究引用、输入集合与用途，核验充分性和采信条件，关联结论并识别变更影响|保留许可片段与版本化定位，按当前权限展开。无权修改数据原件、发布快照或改写研究档案|
 |Research State|领域服务独占研究档案、当前观点、假设、反证、待办问题、复查条件及业务状态的写入权|应用层提交变更请求。模型、任务、Critic 和记忆索引均不能直接改档案|
 |Memory Engineering|记忆治理模块管理跨任务知识的提案、审核、索引、检索、权限、修订、失效和归档|已有事实或观点只登记带版本的引用及检索元数据。可重建的索引不能充当业务事实来源|
+|Research Monitor|管理关注条件、变化检测和复核事件|被动触发，不拦截主动查询，不直接判定假设成立|
 |Context Engineering|按本任务目标发起授权召回、展开证据、排序裁剪，控制单次输入和输出预留|保留关键约束、冲突及引用。放不下时分批或报告缺口。持久记忆的检索与权限检查由记忆模块完成|
 |Working Memory|Executor 持有局部草稿、已查项目、工具回执引用及剩余问题|只在该任务尝试内有效。恢复只读取已确认的检查点，结束后清理临时状态，不能自动转长期记忆|
 

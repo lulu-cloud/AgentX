@@ -45,15 +45,38 @@ def run_tests(port: int, execute_sql: Callable[[str], None]) -> int:
     execute_sql(f"""
         SELECT VERSION();
         CREATE DATABASE agentx;
+        CREATE DATABASE migration_trial;
         CREATE DATABASE scratch;
         CREATE TABLE scratch.probe (id INT PRIMARY KEY) ENGINE=InnoDB;
         CREATE USER 'ax_app'@'%' IDENTIFIED BY '{app}';
         CREATE USER 'ax_migration'@'%' IDENTIFIED BY '{migration}';
-        GRANT SELECT ON agentx.* TO 'ax_app'@'%';
         GRANT SELECT, INSERT ON scratch.probe TO 'ax_app'@'%';
-        GRANT SELECT, CREATE, INSERT, UPDATE, DELETE ON agentx.* TO 'ax_migration'@'%';
+        GRANT SELECT, CREATE, INSERT, UPDATE, DELETE, DROP, REFERENCES
+            ON agentx.* TO 'ax_migration'@'%';
+        GRANT SELECT, CREATE, INSERT, UPDATE, DELETE, DROP, REFERENCES
+            ON migration_trial.* TO 'ax_migration'@'%';
     """)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTX_", "MYSQL_"))}
+    # Provision the actual schema first. The application never acquires migration rights.
+    subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        env={
+            **env,
+            "AGENTX_DB_HOST": "127.0.0.1",
+            "AGENTX_DB_PORT": str(port),
+            "AGENTX_DB_NAME": "agentx",
+            "AGENTX_MIGRATION_USER": "ax_migration",
+            "AGENTX_MIGRATION_PASSWORD": migration,
+        },
+        check=True,
+        timeout=30,
+    )
+    execute_sql("""
+        GRANT SELECT, INSERT ON agentx.evidence_batches TO 'ax_app'@'%';
+        GRANT SELECT, INSERT ON agentx.evidence_entries TO 'ax_app'@'%';
+        GRANT SELECT, INSERT ON agentx.evidence_assessments TO 'ax_app'@'%';
+        GRANT SELECT, INSERT ON agentx.evidence_calls TO 'ax_app'@'%';
+    """)
     env.update(
         AGENTX_TEST_PORT=str(port),
         AGENTX_TEST_APP_KEY=app,

@@ -22,3 +22,7 @@
 ## 分步验证
 
 依[路线图](../ROADMAP.md)分别记录三类结果。AgentX Phase 2 可先在未安装 DataX 的环境中用合成样例和 Fake Provider 验证消费逻辑。DataX Phase 2 发布合成契约样例后，固定样例及双方版本做独立契约验证。DataX Phase 8 验收提供方兼容性，AgentX Phase 9 在另获授权后验收应用端真实对接、权限与故障隔离。替身或样例通过均不能证明真实接通。
+
+## 第三轮补充
+
+[0006](0006-evidence.md) 增加证据语义提取、评估和生命周期。[0007](0007-continuous-research.md) 进一步区分文档工程与按需阅读。应用层按授权选段，关键词召回后仍需判断证据意义。被动监测不拦截主动数据请求。当前 [Fake Provider](../../src/agentx/datax_sample.py) 只兼容[一组固定合成投影](https://github.com/lulu-cloud/DataX/tree/56dfaa61e1d21191129e311a91e4a9bd8c8c8dbf/examples/v1)，精确固定投影用于验证不可重建的部分，不代表通用协议兼容承诺。

@@ -87,3 +87,11 @@ P2-02 的实例复用要求与未消除的 SDK 限制已写入 [README](../../RE
 - 验证范围限受信、非阻塞且响应取消的适配器。一次让出事件循环无法隔离第三方任意未来的取消，超出预算的清理仍可能存活。真实 OTLP、真实模型和生产负载未验。
 
 PASS 仅覆盖上述实现提交。后续归档提交的复审由 XWorkspace 单独记录。等待负责人验收，Phase 2 Evidence 未授权、未启动。
+
+## 第二轮归档复审及负责人补充评审
+
+**评审基线**　[1e86e36a018892111c0e05660de0aea36c0d6b5a](https://github.com/lulu-cloud/AgentX/commit/1e86e36a018892111c0e05660de0aea36c0d6b5a)。XWorkspace 第二轮交接记载，归档仅更新状态和评审记录，独立复审 PASS，无新增 P0、P1、P2。[对应 CI](https://github.com/lulu-cloud/AgentX/actions/runs/51742720928/job/159957161847)通过 78 项离线测试和 8 项 MySQL 8.4.13 集成。
+
+**负责人补充结论**　2026-12-25，负责人已阅读、理解、验收第二轮，补充评审 PASS，授权第三轮 Evidence。此结论只针对上述归档基线。
+
+**负责人 P2-01 · 区分程序执行与业务判断。** 编号属于本次补充，不同于此前独立 Reviewer 对关闭行为的 P2-01。开发者在基线复现，新增的 evidence.validate 操作会被归类为 other，校验无异常时 result 为 ok，没有独立的业务拒绝字段。第三轮按 [ADR 0006](../adr/0006-evidence.md) 登记受控操作与有限业务分类。[回归测试](../../tests/test_evidence.py)同时核对 JSON 与 SDK Span，原句、身份文本、提示词和判断理由不进诊断。第三轮仍需针对实际提交另行独立评审。

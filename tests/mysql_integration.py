@@ -9,7 +9,15 @@ import pytest
 from pydantic import SecretStr
 from sqlalchemy import exc, text
 
+from agentx._evidence_example import example_reader, fake, first_review
+from agentx.evidence.materials import Scope
+from agentx.evidence.service import EvidenceService
+from agentx.evidence.store import Conflict, Journal
+from agentx.evidence_demo import run_demo
+from agentx.observability import Observability
 from agentx.persistence import DatabaseSettings, open_database
+
+BUSINESS = ["evidence_assessments", "evidence_batches", "evidence_calls", "evidence_entries"]
 
 
 @pytest.fixture(scope="module")
@@ -30,12 +38,22 @@ async def schema(app):
         tables = (await session.scalars(text("SHOW TABLES"))).all()
         if not tables:
             return None
-        assert tables == ["alembic_version"]
-        return (await session.scalars(text("SELECT version_num FROM alembic_version"))).all()
+        versions = (
+            await session.scalars(text("SELECT version_num FROM alembic_version"))
+        ).all()
+        assert tables == ["alembic_version"] + (BUSINESS if versions == ["0002"] else [])
+        return versions
 
 
-@pytest.fixture(scope="module")
-def migration_history(app):
+def migration_trial(app):
+    # Run destructive downgrade checks on a second empty, disposable schema only.
+    app = app.model_copy(
+        update={
+            "database": "migration_trial",
+            "username": "ax_migration",
+            "password": SecretStr(os.environ["AGENTX_TEST_MIGRATION_KEY"]),
+        }
+    )
     env = {k: v for k, v in os.environ.items() if not k.startswith("AGENTX_")}
     env.update(
         AGENTX_DB_HOST=app.host,
@@ -44,9 +62,21 @@ def migration_history(app):
         AGENTX_MIGRATION_USER="ax_migration",
         AGENTX_MIGRATION_PASSWORD=os.environ["AGENTX_TEST_MIGRATION_KEY"],
     )
+    return app, env
+
+
+@pytest.fixture(scope="module")
+def migration_history(app):
+    app, env = migration_trial(app)
     history = [asyncio.run(schema(app))]
     assert history == [None], "Migration test requires an empty database"
-    for command, revision in [("upgrade", "head"), ("downgrade", "base"), ("upgrade", "head")]:
+    for command, revision in [
+        ("upgrade", "0001"),
+        ("upgrade", "head"),
+        ("downgrade", "0001"),
+        ("downgrade", "base"),
+        ("upgrade", "head"),
+    ]:
         subprocess.run(
             [sys.executable, "-m", "alembic", command, revision],
             env=env,
@@ -58,7 +88,31 @@ def migration_history(app):
 
 
 def test_migrations_from_empty_schema(migration_history):
-    assert migration_history == [None, ["0001"], [], ["0001"]]
+    assert migration_history == [None, ["0001"], ["0002"], ["0001"], [], ["0002"]]
+
+
+def test_migration_refuses_drop_even_if_only_a_call_intent_exists(app, migration_history):
+    assert migration_history[-1] == ["0002"]
+    isolated, env = migration_trial(app)
+
+    async def seed():
+        async with open_database(isolated) as sessions, sessions.begin() as session:
+            await session.execute(
+                text(
+                    "INSERT INTO evidence_calls (research,run,call_id,stage,payload) "
+                    "VALUES (1,1,1,'intent','synthetic')"
+                )
+            )
+
+    asyncio.run(seed())
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", "downgrade", "0001"],
+        env=env,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode and b"refusing to drop nonempty evidence tables" in result.stderr
+    assert asyncio.run(schema(isolated)) == ["0002"]
 
 
 @pytest.mark.asyncio
@@ -72,11 +126,20 @@ async def test_invalid_login_is_rejected(app):
 
 @pytest.mark.asyncio
 async def test_app_cannot_migrate(app, migration_history):
-    assert migration_history[-1] == ["0001"]
+    assert migration_history[-1] == ["0002"]
     async with open_database(app) as sessions:
+        async with sessions.begin() as session:
+            assert (await session.scalars(text("SHOW TABLES"))).all() == BUSINESS
         for sql in (
             "CREATE TABLE forbidden (id INT)",
+            "INSERT INTO alembic_version (version_num) VALUES ('0003')",
+            "UPDATE alembic_version SET version_num='0003'",
             "DELETE FROM alembic_version",
+            "ALTER TABLE alembic_version ADD COLUMN forbidden INT",
+            "DROP TABLE alembic_version",
+            *(f"DELETE FROM {name}" for name in BUSINESS),
+            *(f"UPDATE {name} SET payload='forbidden'" for name in BUSINESS),
+            *(f"ALTER TABLE {name} ADD COLUMN forbidden INT" for name in BUSINESS),
         ):
             with pytest.raises(exc.DBAPIError) as error:
                 async with sessions.begin() as session:
@@ -176,3 +239,101 @@ async def test_dispose_releases_server_connection_on_exception(app):
             raise RuntimeError("shutdown")
     async with open_database(app) as fresh, fresh.begin() as session:
         assert await session.scalar(acquire) == 1
+
+
+@pytest.mark.asyncio
+async def test_evidence_demo_reload_and_retry_on_separate_connections(app):
+    async with open_database(app) as sessions, Observability() as obs:
+        original = await run_demo(Journal(sessions), fake(), obs)
+        assert len(original.entries) == 8
+        assert sum(len(b.assessments) for b in original.batches) == 20
+    async with open_database(app) as sessions, Observability() as obs:
+        book, reader = Journal(sessions), example_reader()
+        scope = Scope(reader, 7, "research", original.batches[-1].receipt.request.as_of)
+        assert (await book.history(scope)).batches == original.batches
+        retry = await EvidenceService(reader, book, fake(), obs).register(first_review())
+        assert retry == original.batches[0]
+        async with sessions.begin() as tx:
+            assert (
+                await tx.scalar(
+                    text("SELECT COUNT(*) FROM evidence_calls WHERE research=7 AND call_id>0")
+                )
+            ) == 8
+
+
+def local_fact_case(study):
+    source = example_reader()
+    source.research = study
+    req = first_review().model_copy(
+        update={
+            "research": study,
+            "incoming": ("inventory",),
+            "hypotheses": (),
+        }
+    )
+    return source, req, Scope(source, study, "research", req.as_of)
+
+
+@pytest.mark.asyncio
+async def test_mysql_concurrent_same_key_no_duplicates(app):
+    reader, req, scope = local_fact_case(12)
+    async with open_database(app) as sessions, Observability() as obs:
+        service = EvidenceService(reader, Journal(sessions), fake(), obs)
+        async with asyncio.timeout(10):
+            results = await asyncio.gather(
+                *[service.register(req) for _ in range(4)], return_exceptions=True
+            )
+        good = [r for r in results if not isinstance(r, Exception)]
+        assert good and all(r == good[0] or isinstance(r, Conflict) for r in results)
+        assert (await service.journal.history(scope)).batches == (good[0],)
+        assert await service.register(req) == good[0]
+        with pytest.raises(Conflict):
+            await service.register(req.model_copy(update={"topic": "different"}))
+
+
+@pytest.mark.asyncio
+async def test_business_transaction_rollback_and_unknown_commit_reconciliation(app):
+    reader, req, scope = local_fact_case(13)
+
+    class Fault(Journal):
+        fail = True
+
+        async def _save(self, batch, authorize):
+            def before_commit():
+                authorize()
+                if self.fail:
+                    raise RuntimeError("rollback")
+
+            await super()._save(batch, before_commit)
+            raise TimeoutError("lost commit reply")
+
+    async with open_database(app) as sessions, Observability() as obs:
+        book = Fault(sessions)
+        service = EvidenceService(reader, book, fake(), obs)
+        with pytest.raises(RuntimeError, match="rollback"):
+            await service.register(req)
+        assert not (await book.history(scope)).batches
+        async with sessions.begin() as tx:
+            for table in BUSINESS:
+                assert (
+                    await tx.scalar(text(f"SELECT COUNT(*) FROM {table} WHERE research=13"))
+                ) == 0
+        book.fail = False
+        with pytest.raises(TimeoutError):
+            await service.register(req)
+    async with open_database(app) as fresh, Observability() as obs:
+        recovered = await EvidenceService(reader, Journal(fresh), fake(), obs).register(req)
+        assert recovered.receipt.revision == 1
+        assert (await Journal(fresh).history(scope)).batches == (recovered,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("study", "order"),
+    [(21, "model_first"), (22, "fact_first"), (23, "both_model"), (24, "same_request")],
+)
+async def test_mysql_unique_claim_survives_reopen(app, compete, study, order):
+    async with open_database(app) as sessions:
+        scope, batch = await compete(Journal(sessions), study, order)
+    async with open_database(app) as sessions:
+        assert (await Journal(sessions).history(scope)).batches == (batch,)
