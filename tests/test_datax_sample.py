@@ -208,6 +208,11 @@ async def test_missing_inputs_bad_mode_wrong_use_and_time_fail_closed(files):
         ("metric_result", "definition.parameters.window", 20),
         ("metric_result", "definition.include_current", 1),
         ("metric_result", "definition.implementation", "float"),
+        ("metric_result", "inputs", []),
+        ("metric_result", "inputs", ""),
+        ("metric_result", "inputs", None),
+        ("metric_result", "inputs", "wrong"),
+        ("metric_result", "inputs", [None] * 5),
         ("metric_result", "inputs.4.revision", 1),
         ("metric_result", "inputs.4.close", "20"),
         ("metric_result", "inputs.4.source", "other"),
@@ -234,3 +239,29 @@ async def test_reject_incompatible_or_unverifiable_export(files, sample, path, r
     files[sample] = encode(data)
     with pytest.raises(Rejected):
         scope(FrozenDataX(files, research=9)).read(MA5)
+
+
+async def test_wrong_shapes_at_every_nested_field_are_controlled_rejections(files):
+    def fields(parent):
+        if type(parent) is dict:
+            keys = parent.keys()
+        elif type(parent) is list:
+            keys = range(len(parent))
+        else:
+            return
+        for key in keys:
+            yield parent, key
+            yield from fields(parent[key])
+
+    for sample, text in files.items():
+        data = decode(text)
+        for parent, key in fields(data):
+            original = parent[key]
+            for replacement in (None, True, 0, 1, "", [], {}):
+                if type(replacement) is type(original) and replacement == original:
+                    continue
+                parent[key] = replacement
+                mutated = files | {sample: encode(data)}
+                parent[key] = original
+                with pytest.raises(Rejected):
+                    scope(FrozenDataX(mutated, research=9)).read(MA5)

@@ -51,4 +51,4 @@ OpenTelemetry API 与 SDK 由 uv 锁定，使用其 SpanProcessor 与 ReadableSp
 
 ## 第三轮补充
 
-[0006](0006-evidence.md) 按负责人补充评审的 P2-01 单列程序执行结果和业务判定。预登记 evidence.read、evidence.extract、evidence.assess、evidence.validate、evidence.register、evidence.review 和 llm.generate。只有证据操作允许增加 business_decision，值限定为 accepted、rejected、insufficient 和 duplicate。JSON 与 SDK Span 同源。原始引用、解释、冲突、模型身份、Prompt、Schema、回执和预算留在受限业务路径。诊断仅使用原有身份、计量与分类白名单。
+[0006](0006-evidence.md) 按负责人补充评审的 P2-01 单列程序执行结果和业务判定。预登记 evidence.read、evidence.extract、evidence.assess、evidence.validate、evidence.register、evidence.review 和 llm.generate。只有证据操作允许增加 business_decision。经[第三轮首审 P2-04](../reviews/phase-02.md)修正，值限定为 accepted、rejected、insufficient、irrelevant、mixed、no_candidates 和 duplicate。登记缺口成功可以与未采纳任何段落同时成立。JSON 与 SDK Span 同源。原始引用、解释、冲突、模型身份、Prompt、Schema、回执和预算留在受限业务路径。诊断仅使用受控身份、计量与分类。

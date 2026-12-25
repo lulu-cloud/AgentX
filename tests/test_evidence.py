@@ -25,7 +25,7 @@ from agentx.evidence.records import Event, Hypothesis, Link, Review
 from agentx.evidence.service import EvidenceService
 from agentx.evidence.store import Conflict, memory_journal
 from agentx.evidence_demo import run_demo
-from agentx.llm import Attempt, FakeModel, Limits, ModelError, decode
+from agentx.llm import Attempt, FakeModel, Limits, ModelError, Reply, decode, encode
 from agentx.observability import MemoryExporter, Observability
 
 pytestmark = pytest.mark.asyncio
@@ -110,7 +110,7 @@ async def test_research_and_reassessment_keep_counterevidence_citations_and_old_
     rows = [decode(line) for line in log.getvalue().splitlines()]
     validated = [e for e in rows if e["operation"] == "evidence.validate"]
     assert validated[0]["result"] == "ok" and validated[0]["business_decision"] == "rejected"
-    assert validated[1]["business_decision"] == "insufficient"
+    assert validated[1]["business_decision"] == "mixed"
     assert any(line.get("business_decision") == "duplicate" for line in rows)
     spans = [s for s in sdk.spans if s.name == "evidence.validate"]
     assert spans[0].attributes["result"] == "ok"
@@ -213,7 +213,7 @@ async def test_status_history_is_append_only_and_changes_need_reassessment(opera
         assert current.events == (e,) and current.at(1) == batch
         assert current.needs_review("orders", "H1")
         assert current.needs_review("management", "H1")  # had conflicting evidence
-        assert not current.needs_review("inventory", "H1")
+        assert current.needs_review("inventory", "H1")  # shared input despite no conflict
         assert await svc.journal.expand(scope(svc, SECOND), "orders") == source("orders")
         with pytest.raises(Rejected):
             await svc.register(review(run=3, at=SECOND, recall=("orders",)))
@@ -657,3 +657,212 @@ async def test_repeated_local_hour_preserves_instant_across_publication_storage_
         event = Event(action="correct", target="inventory", related="rev2", reason="复核")
         with pytest.raises(Rejected, match="invalid correction"):
             await svc.register(review("rev2", run=2, at=future, events=(event,)))
+
+
+@pytest.mark.parametrize(
+    ("model", "status"),
+    [
+        (101, "completed"),
+        (None, "completed"),
+        ("   ", "completed"),
+        ("bad\nmodel", "completed"),
+        ("x" * 129, "completed"),
+        ("demo", 101),
+        ("demo", ["completed"]),
+        ("demo", "unavailable"),
+        ("demo", "rate_limited"),
+    ],
+)
+async def test_invalid_provider_reply_is_metered_but_never_poisons_old_history(model, status):
+    class Broken(FakeModel):
+        async def generate(self, request):
+            return Reply(encode(scripted(request)), model, 37, 12, status)
+
+    async with study(model=Broken(scripted)) as svc:
+        first = await svc.register(review("inventory"))
+        bad = review("orders", run=2, at=SECOND)
+        with pytest.raises(ModelError, match="response"):
+            await svc.register(bad)
+        (cost,) = await attempted(svc)
+        assert cost.outcome == "response" and (cost.input_tokens, cost.output_tokens) == (
+            37,
+            12,
+        )
+        assert cost.response_model == ("demo" if model == "demo" else None)
+        with pytest.raises(Conflict):
+            await svc.register(bad)
+        assert (await history(svc, FIRST)).batches == (first,)
+        assert (await history(svc, SECOND)).batches == (first,)
+        assert await svc.register(review("inventory")) == first
+
+
+async def test_future_corrupt_model_payload_does_not_break_an_earlier_cutoff():
+    async with study() as svc:
+        first = await svc.register(review("inventory"))
+        await svc.register(review("orders", run=2, at=SECOND))
+        # Simulate corruption on the disposable DB, never with app credentials.
+        async with svc.journal._transaction() as tx:
+            await tx.execute(
+                db.calls.update()
+                .where(db.calls.c.run == 2, db.calls.c.stage == "receipt")
+                .values(payload='{"response_model":101}')
+            )
+        assert (await history(svc, FIRST)).batches == (first,)
+        with pytest.raises(Rejected):
+            await history(svc, SECOND)
+
+
+@pytest.mark.parametrize("action", ["withdraw", "review"])
+async def test_all_assessor_inputs_need_review_after_source_event_until_reassessed(action):
+    async with study() as svc:
+        old = await run_demo(svc.journal, svc.provider, svc.obs)
+        assert not old.needs_review("revenue", "H1")
+        assert "orders" not in old.latest["revenue", "H1"].judgment.conflicts
+        assert not old.latest["inventory", "H1"].judgment.conflicts
+        # Re-evaluate cost alone before changing the status of orders.
+        independent = await svc.register(
+            review(run=3, at=SECOND, recall=("cost",), hypotheses=HYPOTHESES)
+        )
+        assert independent.receipt.assessed == ("cost",)
+        event = Event(action=action, target="orders", reason="检查补库信息")
+        await svc.register(review(run=4, at=SECOND, events=(event,)))
+        after = await history(svc, SECOND)
+        assert after.needs_review("inventory", "H1")
+        assert after.needs_review("revenue", "H1")
+        assert not after.needs_review("cost", "H1")
+        assert not (await history(svc, FIRST)).needs_review("inventory", "H1")
+        # Reassess one hypothesis using only the permitted inventory fact.
+        await svc.register(
+            review(run=5, at=SECOND, recall=("inventory",), hypotheses=(HYPOTHESES[0],))
+        )
+        latest = await history(svc, SECOND)
+        assert not latest.needs_review("inventory", "H1")
+        assert latest.needs_review("inventory", "H2")
+        assert latest.needs_review("revenue", "H1")
+
+
+@pytest.mark.parametrize("reason", ["irrelevant", "insufficient"])
+async def test_unadmitted_reprint_cannot_expand_or_be_retroactively_approved(reason):
+    def reject(req):
+        return {
+            "items": [
+                {"ref": "orders", "status": reason, "claim": None, "question": "核对上文？"}
+            ]
+        }
+
+    async with study(model=FakeModel(reject)) as svc:
+        first = await svc.register(review("wire", "orders"))
+        assert not first.entries
+        assert first.receipt.duplicates == (("wire", "orders"),)
+        for ref in ("orders", "wire"):
+            with pytest.raises(Rejected):
+                await svc.journal.expand(scope(svc), ref)
+        svc.provider = fake()
+        await svc.register(review("orders", run=2))
+        assert await svc.journal.expand(scope(svc), "orders") == source("orders")
+        with pytest.raises(Rejected):
+            await svc.journal.expand(scope(svc), "wire")
+        await svc.register(review("wire", run=3))
+        assert await svc.journal.expand(scope(svc), "wire") == source("wire")
+
+
+@pytest.mark.parametrize(
+    ("statuses", "decision"),
+    [
+        (("irrelevant",), "irrelevant"),
+        (("irrelevant", "irrelevant"), "irrelevant"),
+        (("insufficient",), "insufficient"),
+        (("candidate", "irrelevant"), "mixed"),
+        (("insufficient", "irrelevant"), "mixed"),
+        (("candidate", "insufficient"), "mixed"),
+        (("candidate", "candidate"), "accepted"),
+    ],
+)
+async def test_extraction_and_registration_report_real_admission_decisions(statuses, decision):
+    def classify(req):
+        items = scripted(req)["items"]
+        for item, status in zip(items, statuses, strict=True):
+            if status != "candidate":
+                item.update(status=status, claim=None)
+        return {"items": items}
+
+    log, sdk = StringIO(), MemoryExporter()
+    async with (
+        memory_journal() as book,
+        Observability(Settings(), stream=log, exporter=sdk) as obs,
+    ):
+        service = EvidenceService(example_reader(), book, FakeModel(classify), obs)
+        batch = await service.register(review(*("orders", "cost")[: len(statuses)]))
+        assert len(batch.entries) == statuses.count("candidate")
+        assert len(batch.receipt.gaps) == len(statuses) - len(batch.entries)
+    names = {"evidence.validate", "evidence.register"}
+    rows = [decode(line) for line in log.getvalue().splitlines()]
+    for checked in (
+        [r for r in rows if r["operation"] in names],
+        [s.attributes for s in sdk.spans if s.name in names],
+    ):
+        assert len(checked) == 2
+        assert all(
+            row["result"] == "ok" and row["business_decision"] == decision for row in checked
+        )
+
+
+async def test_no_new_candidates_and_invalid_empty_reply_are_distinct():
+    log = StringIO()
+    async with memory_journal() as book, Observability(Settings(), stream=log) as obs:
+        service = EvidenceService(
+            example_reader(), book, FakeModel(lambda req: {"items": []}), obs
+        )
+        await service.register(review("inventory"))
+        event = Event(action="review", target="inventory", reason="需要复查")
+        await service.register(review(run=2, events=(event,)))
+        with pytest.raises(ModelError, match="rejected"):
+            await service.register(review("cost", run=3))
+    rows = [decode(line) for line in log.getvalue().splitlines()]
+    assert [
+        row["business_decision"] for row in rows if row["operation"] == "evidence.register"
+    ] == ["accepted", "no_candidates"]
+    assert [
+        row["business_decision"] for row in rows if row["operation"] == "evidence.validate"
+    ] == ["rejected", "rejected"]
+
+
+async def test_same_review_withdrawal_marks_previous_direction_before_reassessment():
+    previous = []
+
+    def answer(request):
+        if request.name == "assess_evidence":
+            previous.append(decode(request.data)["previous"])
+        return scripted(request)
+
+    async with study(model=FakeModel(answer)) as svc:
+        await svc.register(first_review())
+        event = Event(action="withdraw", target="orders", reason="披露撤回")
+        await svc.register(
+            review(
+                run=2,
+                at=SECOND,
+                recall=("inventory",),
+                events=(event,),
+                hypotheses=(HYPOTHESES[0],),
+            )
+        )
+        assert previous[0] == []
+        (old,) = previous[1]
+        assert old["evidence"] == "inventory" and old["needs_review"] is True
+        current = await history(svc, SECOND)
+        assert not current.active("orders")
+        assert current.latest["inventory", "H1"].version == 2
+        assert not current.needs_review("inventory", "H1")
+        assert current.needs_review("inventory", "H2")
+
+
+async def test_journal_revalidates_an_attempt_even_if_caller_bypasses_model_validation():
+    async with study() as svc:
+        first = await svc.register(review("orders"))
+        bad = first.attempts[0].model_copy(update={"response_model": 101})
+        with pytest.raises(ValidationError):
+            await svc.journal._record(review("orders", run=2), bad)
+        with pytest.raises(ValidationError):
+            await svc.journal._save(first.model_copy(update={"attempts": (bad,)}), lambda: None)
+        assert await attempted(svc) == list(first.attempts)

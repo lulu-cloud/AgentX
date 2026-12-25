@@ -1,5 +1,6 @@
 """Immutable business records. A hypothesis is a versioned input, never modified here."""
 
+from collections.abc import Iterable
 from typing import Annotated, Literal, Self
 
 from pydantic import Field, model_validator
@@ -90,6 +91,16 @@ class Gap(Frozen):
     question: Prose
 
 
+def admission_decision(accepted: bool, gap_reasons: Iterable[str]) -> str:
+    """Describe evidence admission, independently of whether validation/storage succeeded."""
+    states = set(gap_reasons)
+    if accepted:
+        states.add("accepted")
+    if len(states) > 1:
+        return "mixed"
+    return next(iter(states), "no_candidates")
+
+
 class Receipt(Frozen):
     request: Review
     request_digest: Key
@@ -112,7 +123,16 @@ class History:
 
     def __init__(self, batches: tuple[Batch, ...]):
         self.batches = batches
-        self.entries = {e.source.ref: e for b in batches for e in b.entries}
+        self.entries: dict[str, Evidence] = {}
+        self.citable_aliases: dict[str, Pin] = {}
+        for batch in batches:
+            self.entries.update((e.source.ref, e) for e in batch.entries)
+            # Source deduplication precedes extraction. Only an already admitted
+            # original can make its reprint citable in this batch. No backfilling.
+            pins = {pin.ref: pin for pin in batch.receipt.pins}
+            for alias, target in batch.receipt.duplicates:
+                if target in self.entries and alias != target and alias in pins:
+                    self.citable_aliases[alias] = pins[alias]
         self.hypotheses = {h.id: h for b in batches for h in b.receipt.request.hypotheses}
         self.latest = {
             (a.judgment.evidence, a.judgment.hypothesis): a
@@ -139,17 +159,16 @@ class History:
             e.target == ref and e.action not in ("supplement", "review") for e in self.events
         )
 
-    def needs_review(self, evidence: str, hypothesis: str) -> bool:
-        """A new signal can require review without making a historical fact false."""
+    def needs_review(
+        self, evidence: str, hypothesis: str, *, pending: tuple[Event, ...] = ()
+    ) -> bool:
+        """All inputs to the latest assessment may have informed its interpretation."""
         target = self.latest.get((evidence, hypothesis))
         if target is None:
             return True
+        changed = {event.target for event in pending}
         for batch in reversed(self.batches):
             if target in batch.assessments:
-                return False
-            if any(
-                e.target in (evidence, *target.judgment.conflicts)
-                for e in batch.receipt.request.events
-            ):
-                return True
+                return not changed.isdisjoint(batch.receipt.assessed)
+            changed.update(e.target for e in batch.receipt.request.events)
         return True

@@ -1,8 +1,14 @@
 # AgentX 当前进度 · 2026-12-26
 
-**两轮成果均已由负责人验收。当前只授权第三轮 Phase 2 Evidence。** 第三轮实现待独立评审，未进入 Phase 3。上一轮最终归档 [1e86e36a018892111c0e05660de0aea36c0d6b5a](https://github.com/lulu-cloud/AgentX/commit/1e86e36a018892111c0e05660de0aea36c0d6b5a) 的独立复审和[负责人补充评审](reviews/phase-01.5.md) 均为 PASS。
+**两轮成果均已由负责人验收。当前只授权第三轮 Phase 2 Evidence。** 上一轮最终归档 [1e86e36a018892111c0e05660de0aea36c0d6b5a](https://github.com/lulu-cloud/AgentX/commit/1e86e36a018892111c0e05660de0aea36c0d6b5a) 的独立复审和[负责人补充评审](reviews/phase-01.5.md) 均为 PASS。未进入 Phase 3。
 
-## 第三轮交付与开发自测
+## 第三轮独立评审与修复
+
+[首审](reviews/phase-02.md)针对 [e1df462364f1278c8d860c881e1ff28bbc67a99c](https://github.com/lulu-cloud/AgentX/commit/e1df462364f1278c8d860c881e1ff28bbc67a99c) 给出 CHANGES_REQUESTED，P0 为 0，P1 为 2，P2 为 4。[首审提交 CI](https://github.com/lulu-cloud/AgentX/actions/runs/51814944892/job/160188348962)通过 237 项离线测试及 MySQL 8.4.13 的 16 项集成。
+
+首轮修复已完成开发自测，**等待独立复审**。异常模型回执不再污染业务历史，复核范围覆盖最新评估实际读过的材料，同批待处理事件也体现在旧判断中。另修正空指标输入、未采纳转载展开、互相矛盾的 HTTP 完成状态和未采纳时的业务分类。非编辑隔离安装与 274 项离线测试、Ruff 两项通过，真实隔离 MySQL 8.4.13 增加无效模型回执跨连接验证，共 17 项通过。
+
+## 第三轮首审提交的交付与开发自测
 
 1. [青岚包装演示](EVIDENCE.md)按需取段，核对原文、主体、时间、质量和权限。库存指标直接登记，明确同源的转载只评估一次。第二次研究取回选中的历史证据，保留正反关系、重评版本、冲突和待查问题。默认 Fake 最终 8 条证据、20 条评估。故意引用错误时，程序执行成功和业务拒绝能同时在 JSON、SDK Span 中看到。
 2. [模型调用](../src/agentx/llm.py)加入上下文和单请求预算、用量、有限修正、超时和取消。锁定 httpx 用于 [Responses 传输](../src/agentx/openai_responses.py)，aiosqlite 仅用于临时演示和测试。真实适配通过无网络的 HTTP 替身运行两套提示词，测试接受与 Fake 不同的观点。没有调用付费模型，输出效果、账号兼容性和真实费用未验证。

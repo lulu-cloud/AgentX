@@ -330,3 +330,27 @@ async def test_if_authorization_changes_while_saving_intent_do_not_send():
     with pytest.raises(PermissionError):
         await request(client, authorize=guard)
     assert [a.outcome for a in rows] == ["pending", "denied"] and not sent
+
+
+@pytest.mark.parametrize("details", [{"reason": "max_output_tokens"}, {}, "unexpected", False])
+async def test_conflicting_completion_status_is_never_accepted_or_repaired(details):
+    body = payload() | {"incomplete_details": details}
+    client, records = session(adapter(lambda req: httpx.Response(200, json=body)))
+    with pytest.raises(ModelError, match="response"):
+        await request(client)
+    assert [r.outcome for r in records] == ["pending", "response"]
+    assert records[-1].response_model == "demo-model-2"
+    assert (records[-1].input_tokens, records[-1].output_tokens) == (37, 12)
+    assert client.remaining == client.limits.tokens - 49
+
+
+@pytest.mark.parametrize("bad", [101, "invalid model", None])
+async def test_bad_http_model_identity_cannot_hide_valid_usage(bad):
+    body = payload() | {"model": bad}
+    client, records = session(adapter(lambda req: httpx.Response(200, json=body)))
+    with pytest.raises(ModelError, match="response"):
+        await request(client)
+    assert [r.outcome for r in records] == ["pending", "response"]
+    assert records[-1].response_model is None
+    assert (records[-1].input_tokens, records[-1].output_tokens) == (37, 12)
+    assert client.remaining == client.limits.tokens - 49

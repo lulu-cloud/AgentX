@@ -5,7 +5,14 @@ from collections.abc import Iterable
 from agentx.evidence.materials import Reader, Rejected, Scope, Source
 from agentx.evidence.prompts import ASSESS, EXTRACT
 from agentx.evidence.reasoning import assess, extract
-from agentx.evidence.records import Batch, Evidence, History, Receipt, Review
+from agentx.evidence.records import (
+    Batch,
+    Evidence,
+    History,
+    Receipt,
+    Review,
+    admission_decision,
+)
 from agentx.evidence.store import Conflict, Journal
 from agentx.llm import Limits, Provider, Session, fingerprint
 from agentx.observability import Observability
@@ -206,6 +213,8 @@ class EvidenceService:
                     status.business_decision = "duplicate"
                     return concurrent
                 raise
-            status.business_decision = "accepted"
+            status.business_decision = admission_decision(
+                bool(entries), (gap.reason for gap in gaps)
+            )
         authorize()
         return batch

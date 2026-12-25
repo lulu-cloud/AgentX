@@ -2,11 +2,12 @@
 
 import asyncio
 import json
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from hashlib import sha256
-from typing import Protocol
+from typing import Annotated, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -113,7 +114,7 @@ class Request:
 @dataclass(frozen=True)
 class Reply:
     text: str = field(repr=False)
-    model: str
+    model: str | None
     input_tokens: int | None
     output_tokens: int | None
     status: str = "completed"
@@ -141,12 +142,23 @@ class FakeModel:
         return Reply(text, self.model, len(request.data), len(text))
 
 
+_MODEL_ID = r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}"
+type ModelId = Annotated[str, Field(pattern=f"^{_MODEL_ID}$")]
+
+
 class Attempt(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+    model_config = ConfigDict(
+        frozen=True,
+        extra="forbid",
+        strict=True,
+        revalidate_instances="always",
+        hide_input_in_errors=True,
+        allow_inf_nan=False,
+    )
     call_id: int
     retry_of: int | None
     provider: str
-    requested_model: str
+    requested_model: ModelId
     operation: str
     prompt: str
     schema_version: str
@@ -154,7 +166,7 @@ class Attempt(BaseModel):
     context: tuple[str, ...]
     reserved: int
     outcome: str = "pending"
-    response_model: str | None = None
+    response_model: ModelId | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
     elapsed_ms: float | None = None
@@ -223,7 +235,7 @@ class Session:
             await self.record(attempt)
             started = time.monotonic_ns()
             outcome = "transport"
-            reply = None
+            response_model = input_tokens = output_tokens = None
             try:
                 authorize()  # permission may have changed while persisting the intent
                 with self.obs.span(
@@ -234,18 +246,28 @@ class Session:
                 ) as usage:
                     async with asyncio.timeout(self.limits.timeout_s):
                         reply = await self.provider.generate(request)
-                    if not isinstance(reply, Reply) or type(reply.text) is not str:
-                        reply = None
+                    if type(reply) is not Reply:
                         raise ModelError("response")
+                    if type(reply.model) is str and re.fullmatch(_MODEL_ID, reply.model):
+                        response_model = reply.model
+                    # Meter independently. An invalid envelope can still carry valid usage.
                     counts = (reply.input_tokens, reply.output_tokens)
                     if all(type(n) is int and 0 <= n < 1 << 31 for n in counts):
+                        input_tokens, output_tokens = counts
                         usage.input_tokens, usage.output_tokens = counts
                         self.remaining += reserved - sum(counts)
                         if sum(counts) > reserved or counts[1] > request.output_tokens:
                             self.remaining = 0
                             raise ModelError("overspend")
-                    elif counts != (None, None):
-                        reply = None
+                    elif any(n is not None for n in counts):
+                        raise ModelError("response")
+                    if (
+                        response_model is None
+                        or type(reply.text) is not str
+                        or type(reply.status) is not str
+                        or reply.status
+                        not in ("completed", "refusal", "incomplete", "response")
+                    ):
                         raise ModelError("response")
                     if reply.status != "completed":
                         raise ModelError(reply.status)
@@ -266,7 +288,7 @@ class Session:
                         return candidate
                     outcome = "rejected"
                     feedback = "\n上次校验未通过。" + correction
-                if reply.input_tokens is None:
+                if input_tokens is None:
                     raise ModelError(outcome)  # missing usage is never a free retry
             except asyncio.CancelledError:
                 outcome = "cancelled"
@@ -284,13 +306,14 @@ class Session:
             except Exception:
                 raise ModelError("transport") from None
             finally:
-                done = attempt.model_copy(
-                    update={
+                done = Attempt.model_validate(
+                    {
+                        **attempt.model_dump(),
                         "outcome": outcome,
                         "elapsed_ms": round((time.monotonic_ns() - started) / 1e6, 3),
-                        "response_model": reply.model if reply else None,
-                        "input_tokens": reply.input_tokens if reply else None,
-                        "output_tokens": reply.output_tokens if reply else None,
+                        "response_model": response_model,
+                        "input_tokens": input_tokens,
+                        "output_tokens": output_tokens,
                     }
                 )
                 self.attempts.append(done)

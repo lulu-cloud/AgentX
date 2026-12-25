@@ -18,7 +18,7 @@ uv run --locked --offline python -m agentx.evidence_demo --wrong-quote --trace
 
 先看青岚包装的 `orders`。一季报第 7 页第 3 段既有补库又有折价促销，模拟评估支持 H1 需求复苏、反对 H2 盈利改善。次季毛利率回升，H2 对应的判断追加 v2，改为无法确定。收入增长和经营现金流下降的冲突仍在。第二次请求重投后仍有 8 条证据、20 份历史评估。退出即清空内存库。
 
-加 `--wrong-quote` 可以看到错误引用在首次校验时被拒绝，第二次核对通过后才登记。`--trace` 在标准错误输出受控 JSON，校验可以同时出现 `result=ok` 和 `business_decision=rejected`。终端标准输出展示获准的虚构材料。
+加 `--wrong-quote` 可以看到错误引用在首次校验时被拒绝，第二次核对通过后才登记。`--trace` 在标准错误输出受控 JSON，校验可以同时出现 `result=ok` 和 `business_decision=rejected`。修正后仍有一段缺少上文，首次有效提取和入档都标为 `mixed`。终端标准输出展示获准的虚构材料。
 
 - [跟着一次业务执行读源码](docs/EVIDENCE.md)包含输入、实际 Prompt、JSON Schema、失败修正、数据库和另获付费授权后才可使用的真实入口。
 - [DataX 四份合成样例回归](tests/test_datax_sample.py)使用固定提供方版本，单独验证旧价 20 与新指标输入 21。运行 `uv run --locked --offline pytest -q tests/test_datax_sample.py`，无需安装 DataX。

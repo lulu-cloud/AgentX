@@ -84,9 +84,7 @@ class OpenAIResponses:
 
 
 def _reply(body: dict) -> Reply:
-    model = body["model"]
-    if not _MODEL.fullmatch(model):
-        raise ModelError("response")
+    model = body.get("model")
     incoming = outgoing = None
     usage = body.get("usage")
     if usage is not None:
@@ -98,6 +96,8 @@ def _reply(body: dict) -> Reply:
             raise ModelError("response")
 
     # A refusal or malformed output may still have consumed billable tokens.
+    if type(model) is not str or not _MODEL.fullmatch(model):
+        return Reply("", None, incoming, outgoing, "response")
     try:
         return _output(body, model, incoming, outgoing)
     except (KeyError, ValueError, TypeError, AttributeError):
@@ -109,6 +109,7 @@ def _output(body, model, incoming, outgoing) -> Reply:
         return Reply("", model, incoming, outgoing, "incomplete")
     if (
         body["status"] != "completed"
+        or body.get("incomplete_details") is not None
         or body.get("error") is not None
         or type(body["output"]) is not list
     ):

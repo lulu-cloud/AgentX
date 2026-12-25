@@ -239,7 +239,16 @@ class Observability:
                 if (
                     operation.startswith("evidence.")
                     and type(decision) is str
-                    and decision in ("accepted", "rejected", "insufficient", "duplicate")
+                    and decision
+                    in (
+                        "accepted",
+                        "rejected",
+                        "insufficient",
+                        "irrelevant",
+                        "mixed",
+                        "no_candidates",
+                        "duplicate",
+                    )
                 ):
                     fields["business_decision"] = decision
                 self._finish(operation, frame.span, fields, started_ns + elapsed_ns)

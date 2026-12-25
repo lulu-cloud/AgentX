@@ -72,7 +72,7 @@ class FrozenDataX:
             return self._read(ref, fixed_time(as_of))
         except Rejected:
             raise
-        except (KeyError, ValueError, TypeError, RecursionError, OverflowError):
+        except (KeyError, IndexError, ValueError, TypeError, RecursionError, OverflowError):
             raise Rejected("invalid export") from None
 
     def _read(self, ref, as_of):
@@ -167,8 +167,18 @@ class FrozenDataX:
         snap = self._load("snapshot", as_of)
         metric = self._load("metric_result", as_of)
         manifest = self._load("change_manifest", as_of)
-        (change,) = manifest["changes"]
+        changes = manifest["changes"]
         inputs = metric["inputs"]
+        if (
+            type(changes) is not list
+            or len(changes) != 1
+            or type(changes[0]) is not dict
+            or type(inputs) is not list
+            or len(inputs) != 5
+            or any(type(row) is not dict for row in inputs)
+        ):
+            raise Rejected("invalid change or metric inputs")
+        change = changes[0]
         if not (
             snap["access_scope"] == "synthetic-research"
             and snap["previous"] == manifest["cursor_from"] == old["snapshot"]
@@ -192,7 +202,7 @@ class FrozenDataX:
             and snap["calendar"] == metric["definition"]["calendar"]
             and metric["unit"] == old["price_unit"]
             and not metric["gaps"]
-            and len(inputs) == metric["valid_days"] == 5
+            and len(inputs) == metric["valid_days"]
             and all(
                 _time(item["available_at"]) <= _time(metric["computed_at"]) for item in inputs
             )

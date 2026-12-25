@@ -9,11 +9,12 @@ import pytest
 from pydantic import SecretStr
 from sqlalchemy import exc, text
 
-from agentx._evidence_example import example_reader, fake, first_review
+from agentx._evidence_example import SECOND, example_reader, fake, first_review, scripted
 from agentx.evidence.materials import Scope
 from agentx.evidence.service import EvidenceService
 from agentx.evidence.store import Conflict, Journal
 from agentx.evidence_demo import run_demo
+from agentx.llm import Attempt, FakeModel, ModelError, Reply, encode
 from agentx.observability import Observability
 from agentx.persistence import DatabaseSettings, open_database
 
@@ -337,3 +338,37 @@ async def test_mysql_unique_claim_survives_reopen(app, compete, study, order):
         scope, batch = await compete(Journal(sessions), study, order)
     async with open_database(app) as sessions:
         assert (await Journal(sessions).history(scope)).batches == (batch,)
+
+
+@pytest.mark.asyncio
+async def test_invalid_model_identity_keeps_only_verified_usage_and_previous_history(app):
+    class BadIdentity(FakeModel):
+        async def generate(self, request):
+            return Reply(encode(scripted(request)), 101, 37, 12)
+
+    reader, initial, then = local_fact_case(31)
+    invalid = initial.model_copy(update={"incoming": ("orders",), "run": 2, "as_of": SECOND})
+    async with open_database(app) as sessions, Observability() as obs:
+        service = EvidenceService(reader, Journal(sessions), BadIdentity(scripted), obs)
+        first = await service.register(initial)
+        with pytest.raises(ModelError, match="response"):
+            await service.register(invalid)
+    async with open_database(app) as fresh, Observability() as obs:
+        book = Journal(fresh)
+        for scope in (then, Scope(reader, 31, "research", SECOND)):
+            assert (await book.history(scope)).batches == (first,)
+        service = EvidenceService(reader, book, BadIdentity(scripted), obs)
+        with pytest.raises(Conflict):
+            await service.register(invalid)
+        async with fresh.begin() as tx:
+            (payload,) = (
+                await tx.scalars(
+                    text(
+                        "SELECT payload FROM evidence_calls "
+                        "WHERE research=31 AND run=2 AND stage='receipt'"
+                    )
+                )
+            ).all()
+        cost = Attempt.model_validate_json(payload)
+        assert cost.outcome == "response" and cost.response_model is None
+        assert (cost.input_tokens, cost.output_tokens) == (37, 12)

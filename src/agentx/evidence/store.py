@@ -5,6 +5,7 @@ from collections import defaultdict
 from contextlib import asynccontextmanager, nullcontext
 
 import sqlalchemy as sa
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from agentx.evidence import schema_v1 as db
@@ -15,6 +16,13 @@ from agentx.llm import Attempt, fingerprint
 
 class Conflict(RuntimeError):
     """Re-open the history. Do not replay a possibly sent request on a fresh key."""
+
+
+def _restore(record_type, payload):
+    try:
+        return record_type.model_validate_json(payload)
+    except ValidationError:
+        raise Rejected("invalid history record") from None
 
 
 def _digest(batch: Batch) -> str:
@@ -65,6 +73,7 @@ class Journal:
         )
 
     async def _record(self, review: Review, attempt: Attempt) -> None:
+        attempt = Attempt.model_validate(attempt)
         try:
             async with self._transaction() as tx:
                 if attempt.call_id == 1 and attempt.outcome == "pending":
@@ -82,6 +91,7 @@ class Journal:
             raise Conflict("call already recorded, reconcile by original key") from None
 
     async def _save(self, batch: Batch, authorize) -> None:
+        batch = Batch.model_validate(batch)
         receipt = batch.receipt
         key = dict(research=receipt.request.research, run=receipt.request.run)
         try:
@@ -133,49 +143,54 @@ class Journal:
                     .order_by(db.batches.c.revision)
                 )
             ).all()
+            visible = {}
+            for revision, row in enumerate(rows, 1):
+                receipt = _restore(Receipt, row.payload)
+                req = receipt.request
+                if (
+                    revision != row.revision
+                    or row.revision != receipt.revision
+                    or req.run != row.run
+                    or req.research != scope.research
+                    or req.purpose != scope.purpose
+                ):
+                    raise Rejected("inconsistent receipt")
+                if req.as_of <= scope.as_of:
+                    visible[row.run] = (receipt, row.digest)
+            # Never deserialize out-of-scope model payloads, including future attempts.
+            if not visible:
+                return History(())
             parts = defaultdict(list)
             for table, cls in (
                 (db.entries, Evidence),
                 (db.assessments, Assessment),
                 (db.calls, Attempt),
             ):
-                query = table.select().where(table.c.research == scope.research)
+                query = table.select().where(
+                    table.c.research == scope.research, table.c.run.in_(tuple(visible))
+                )
                 if table is db.calls:
-                    query = query.where(
-                        table.c.stage == "receipt",
-                        table.c.run.in_([row.run for row in rows]),
-                    )
+                    query = query.where(table.c.stage == "receipt")
                 for row in (await tx.execute(query)).all():
-                    parts[row.run, cls].append(cls.model_validate_json(row.payload))
+                    parts[row.run, cls].append(_restore(cls, row.payload))
         # Reads are deliberately for a short case history, not an unbounded retrieval service.
-        for revision, row in enumerate(rows, 1):
-            receipt = Receipt.model_validate_json(row.payload)
-            req = receipt.request
-            if (
-                revision != row.revision
-                or row.revision != receipt.revision
-                or req.run != row.run
-                or req.research != scope.research
-                or req.purpose != scope.purpose
-            ):
-                raise Rejected("inconsistent receipt")
+        for run, (receipt, digest) in visible.items():
             batch = Batch(
                 receipt=receipt,
-                entries=tuple(sorted(parts[row.run, Evidence], key=lambda e: e.source.ref)),
+                entries=tuple(sorted(parts[run, Evidence], key=lambda e: e.source.ref)),
                 assessments=tuple(
                     sorted(
-                        parts[row.run, Assessment],
+                        parts[run, Assessment],
                         key=lambda a: (a.judgment.evidence, a.judgment.hypothesis),
                     )
                 ),
-                attempts=tuple(sorted(parts[row.run, Attempt], key=lambda a: a.call_id)),
+                attempts=tuple(sorted(parts[run, Attempt], key=lambda a: a.call_id)),
             )
-            if _digest(batch) != row.digest:
+            if _digest(batch) != digest:
                 raise Rejected("incomplete history")
-            if req.as_of <= scope.as_of:
-                for pin in receipt.pins:
-                    scope.verify(pin)
-                result.append(batch)
+            for pin in receipt.pins:
+                scope.verify(pin)
+            result.append(batch)
         return History(tuple(result))
 
     async def expand(self, scope: Scope, ref: str) -> Source:
@@ -183,11 +198,8 @@ class Journal:
         if entry := history.entries.get(ref):
             return scope.verify(entry.source.pin())
         # A reprint is still a citable location. Never substitute the original document.
-        for batch in history.batches:
-            if any(alias == ref for alias, _ in batch.receipt.duplicates):
-                for pin in batch.receipt.pins:
-                    if pin.ref == ref:
-                        return scope.verify(pin)
+        if pin := history.citable_aliases.get(ref):
+            return scope.verify(pin)
         raise Rejected("unknown evidence")
 
 

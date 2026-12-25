@@ -6,7 +6,14 @@ from collections.abc import Callable
 
 from agentx.evidence.materials import Source
 from agentx.evidence.prompts import ASSESS, EXTRACT, Evaluation, Extraction
-from agentx.evidence.records import Assessment, Evidence, Gap, History, Review
+from agentx.evidence.records import (
+    Assessment,
+    Evidence,
+    Gap,
+    History,
+    Review,
+    admission_decision,
+)
 from agentx.llm import ModelError, Session, encode
 
 
@@ -123,10 +130,9 @@ async def extract(
                 status.business_decision = (
                     "rejected"
                     if problem
-                    else (
-                        "insufficient"
-                        if any(x.status == "insufficient" for x in result.items)
-                        else "accepted"
+                    else admission_decision(
+                        any(item.claim is not None for item in result.items),
+                        (item.status for item in result.items if item.claim is None),
                     )
                 )
                 return problem
@@ -189,7 +195,7 @@ async def assess(
                 hypothesis=h.id,
                 version=old.version,
                 direction=old.judgment.direction,
-                needs_review=history.needs_review(ref, h.id),
+                needs_review=history.needs_review(ref, h.id, pending=review.events),
             )
             for ref in review.recall
             for h in review.hypotheses
