@@ -1,0 +1,203 @@
+"""Exporter faults, bounded retention, shutdown and cancellation."""
+
+import asyncio
+import json
+import threading
+from io import StringIO
+
+import pytest
+
+from agentx.config import Settings
+from agentx.observability import MemoryExporter, Observability
+
+pytestmark = pytest.mark.asyncio
+
+
+async def test_log_and_export_exceptions_never_change_business_or_print_sensitive_details(
+    capsys, caplog
+):
+    secret = "synthetic-private-exporter-canary"
+
+    class BrokenStream(StringIO):
+        def write(self, message):
+            raise OSError(secret)
+
+    class Faults(MemoryExporter):
+        calls = 0
+
+        async def export(self, spans):
+            self.calls += 1
+            match self.calls:
+                case 1:
+                    raise ValueError(secret)
+                case 2:
+                    return False
+                case 3:
+                    raise asyncio.CancelledError(secret)
+                case 4:
+                    await asyncio.Event().wait()
+            return await super().export(spans)
+
+        async def shutdown(self):
+            await super().shutdown()
+            raise RuntimeError(secret)
+
+    sink = Faults()
+    async with Observability(
+        Settings(trace_export_timeout_ms=5), stream=BrokenStream(), exporter=sink
+    ) as obs:
+        results = []
+        for i in range(5):
+            with obs.span("query_data", task_id=i + 1):
+                results.append(i * 2)
+        error = LookupError("business-error")
+        with pytest.raises(LookupError) as raised, obs.span("fake_tool"):
+            raise error
+    assert results == [0, 2, 4, 6, 8] and raised.value is error
+    assert sink.calls == 6 and sink.closed
+    assert obs.stats.export_errors == 3
+    assert obs.stats.export_timeouts == obs.stats.close_errors == 1
+    assert obs.stats.log_errors == 6
+    assert obs.stats.exported == len(sink.spans) == 2
+    out, err = capsys.readouterr()
+    assert secret not in out + err + caplog.text + str(obs.stats)
+
+
+async def test_capacity_is_hard_and_submission_does_not_wait_for_export():
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class Blocked(MemoryExporter):
+        async def export(self, spans):
+            entered.set()
+            await release.wait()
+            return await super().export(spans)
+
+    sink = Blocked(capacity=2)
+    async with Observability(
+        Settings(trace_queue_capacity=2, trace_export_timeout_ms=5000),
+        stream=StringIO(),
+        exporter=sink,
+    ) as obs:
+        with obs.span("load_context", task_id=1):
+            pass
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        for i in range(2, 102):
+            with obs.span("query_data", task_id=i):
+                pass
+        assert obs.stats.dropped == 98 and obs.stats.exported == 0
+        release.set()
+    assert obs.stats.exported == 3 and sink.evicted == 1
+    assert [s.attributes["task_id"] for s in sink.spans] == [2, 3]
+    assert sink.closed
+
+
+@pytest.mark.parametrize("stage", ["export", "shutdown", "cancel_close"])
+async def test_bound_shutdown_leaves_no_cooperative_workers(stage):
+    entered = asyncio.Event()
+
+    class Stalled(MemoryExporter):
+        async def export(self, spans):
+            if stage != "shutdown":
+                entered.set()
+                await asyncio.Event().wait()
+            return await super().export(spans)
+
+        async def shutdown(self):
+            try:
+                if stage != "export":
+                    await asyncio.Event().wait()
+            finally:
+                await super().shutdown()
+
+    sink = Stalled()
+    before = set(asyncio.all_tasks())
+    threads = set(threading.enumerate())
+    obs = Observability(
+        Settings(trace_export_timeout_ms=30_000, trace_close_timeout_ms=40),
+        stream=StringIO(),
+        exporter=sink,
+    ).start()
+    for _ in range(3):
+        with obs.span("fake_tool"):
+            pass
+    if stage != "shutdown":
+        await asyncio.wait_for(entered.wait(), timeout=1)
+    async with asyncio.timeout(1):
+        if stage == "cancel_close":
+            task = asyncio.create_task(obs.close())
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            await obs.close()
+        await obs.close()
+    assert sink.closed and obs.stats.close_errors >= 1
+    assert obs.stats.dropped == (0 if stage == "shutdown" else 3)
+    assert set(asyncio.all_tasks()) == before
+    assert set(threading.enumerate()) == threads
+
+
+async def test_cancellation_resistant_adapter_cannot_extend_the_callers_deadline():
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Resistant(MemoryExporter):
+        async def export(self, spans):
+            entered.set()
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    continue
+            return False
+
+    sink = Resistant()
+    before = set(asyncio.all_tasks())
+    obs = Observability(
+        Settings(trace_export_timeout_ms=5, trace_close_timeout_ms=30),
+        stream=StringIO(),
+        exporter=sink,
+    ).start()
+    try:
+        with obs.span("fake_tool"):
+            result = 42
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        await asyncio.wait_for(obs.close(), timeout=1)
+        assert obs.stats.close_errors and result == 42
+        assert len(set(asyncio.all_tasks()) - before) == 1
+    finally:
+        # A foreign coroutine that suppresses cancellation must cooperate to actually stop.
+        release.set()
+        await asyncio.sleep(0)
+    assert sink.closed and set(asyncio.all_tasks()) == before
+
+
+async def test_sdk_failure_still_allows_logs(monkeypatch, capsys):
+    monkeypatch.setenv("OTEL_PYTHON_CONTEXT", "synthetic-sensitive-context")
+    stream, sink = StringIO(), MemoryExporter()
+    async with Observability(Settings(), stream=stream, exporter=sink) as obs:
+        with obs.span("research.run", research_id=1):
+            answer = 42
+    assert answer == 42 and obs.stats.trace_errors == 1
+    assert sink.closed and not sink.spans
+    row = json.loads(stream.getvalue())
+    assert row["trace_id"] is None and row["span_id"] is None
+    assert row["result"] == "ok" and row["research_id"] == 1
+    assert not capsys.readouterr().err
+
+
+async def test_sync_exporter_is_never_started_on_the_business_loop():
+    class SyncExporter:
+        def export(self, spans):
+            pytest.fail("A synchronous adapter could block the event loop")
+
+        def shutdown(self):
+            pytest.fail("This adapter should remain caller-owned")
+
+    stream = StringIO()
+    async with Observability(Settings(), stream=stream, exporter=SyncExporter()) as obs:
+        with obs.span("research.run"):
+            answer = 42
+    assert answer == 42 and obs.stats.export_errors == 1
+    assert json.loads(stream.getvalue())["result"] == "ok"

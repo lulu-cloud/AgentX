@@ -10,6 +10,8 @@ dependencies = [
     "alembic>=1.14,<2",
     "asyncmy>=0.2.10,<0.3",
     "cryptography>=44",
+    "opentelemetry-api>=1.46.2,<2",
+    "opentelemetry-sdk>=1.46.2,<2",
 ]
 
 [dependency-groups]
@@ -22,6 +24,9 @@ dev = [
 [build-system]
 requires = ["uv_build==0.11.32"]
 build-backend = "uv_build"
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "README.md" }, { file = "src/agentx/**/*.py" }]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

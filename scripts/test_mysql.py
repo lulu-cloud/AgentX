@@ -1,11 +1,42 @@
 """Run the integration suite against one disposable Docker container."""
 
+import argparse
+import json
 import os
 import secrets
 import subprocess
 import sys
 import time
 from collections.abc import Callable
+from pathlib import Path
+
+LOCAL_HOST = "unix:///var/run/docker.sock"
+
+
+def local_docker(env: dict[str, str]) -> list[str]:
+    """Inspect local CLI metadata only, before generating secrets or contacting a daemon."""
+    if {
+        "DOCKER_HOST",
+        "DOCKER_CONTEXT",
+        "DOCKER_CONFIG",
+        "DOCKER_TLS_VERIFY",
+        "DOCKER_CERT_PATH",
+    } & env.keys():
+        raise RuntimeError("Refusing Docker environment overrides")
+    raw = subprocess.check_output(
+        ["docker", "context", "inspect"], text=True, env=env, stderr=subprocess.PIPE, timeout=5
+    )
+    try:
+        (context,) = json.loads(raw)
+        endpoint = context["Endpoints"]["docker"]["Host"]
+        default = context["Name"] == "default"
+    except (ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError("Cannot verify the active Docker context") from exc
+    socket = Path("/var/run/docker.sock")
+    if not default or endpoint != LOCAL_HOST or socket.is_symlink() or not socket.is_socket():
+        raise RuntimeError("Expected the default local Docker socket")
+    # A later context change must not redirect run, exec, port or cleanup.
+    return ["docker", f"--host={LOCAL_HOST}"]
 
 
 def run_tests(port: int, execute_sql: Callable[[str], None]) -> int:
@@ -35,10 +66,20 @@ def run_tests(port: int, execute_sql: Callable[[str], None]) -> int:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument(
+        "--confirm-local-docker",
+        action="store_true",
+        required=True,
+        help="I verified the default socket belongs to an isolated local test daemon.",
+    )
+    parser.parse_args()
+    env = os.environ.copy()
+    docker = local_docker(env)
     root = secrets.token_hex(24)
     container = subprocess.check_output(
         [
-            "docker",
+            *docker,
             "run",
             "--rm",
             "-d",
@@ -50,12 +91,12 @@ def main() -> int:
             "MYSQL_ROOT_HOST=127.0.0.1",
             "mysql:8.4",
         ],
-        env={**os.environ, "MYSQL_ROOT_PASSWORD": root},
+        env={**env, "MYSQL_ROOT_PASSWORD": root},
         text=True,
     ).strip()
     try:
         client = [
-            "docker",
+            *docker,
             "exec",
             "-i",
             "-e",
@@ -67,28 +108,30 @@ def main() -> int:
             "-uroot",
             "--connect-timeout=2",
         ]
-        env = {**os.environ, "MYSQL_PWD": root}
+        client_env = {**env, "MYSQL_PWD": root}
 
         def execute_sql(sql: str) -> None:
-            subprocess.run(client, input=sql, text=True, env=env, check=True)
+            subprocess.run(client, input=sql, text=True, env=client_env, check=True)
 
         # The image's initialization server has networking disabled.
         for _ in range(90):
             check = subprocess.run(
-                [*client, "-e", "SELECT 1"], env=env, capture_output=True, timeout=5
+                [*client, "-e", "SELECT 1"], env=client_env, capture_output=True, timeout=5
             )
             if check.returncode == 0:
                 break
             time.sleep(1)
         else:
             raise TimeoutError("Disposable MySQL did not become ready")
-        address = subprocess.check_output(["docker", "port", container, "3306/tcp"], text=True)
+        address = subprocess.check_output(
+            [*docker, "port", container, "3306/tcp"], text=True, env=env
+        )
         host, port = address.strip().rsplit(":", 1)
         if host != "127.0.0.1":
             raise RuntimeError("Expected a loopback-only port")
         return run_tests(int(port), execute_sql)
     finally:
-        subprocess.run(["docker", "rm", "-f", "-v", container], check=True)
+        subprocess.run([*docker, "rm", "-f", "-v", container], env=env, check=True)
 
 
 if __name__ == "__main__":

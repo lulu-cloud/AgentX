@@ -1,6 +1,6 @@
 # AgentX 总体架构
 
-AgentX 是独立的智能体平台，股票研究是首个应用。采用 Python 模块化单体，研究控制遵循 [ADR 0002](adr/0002-research-control.md)，股票数据接入遵循 [ADR 0004](adr/0004-datax-evidence.md)。下文描述目标行为，已实现和已评审范围见[当前进度](STATUS.md)，验收安排见[路线图](ROADMAP.md)。
+AgentX 是独立的智能体平台，股票研究是首个应用。采用 Python 模块化单体，研究控制遵循 [ADR 0002](adr/0002-research-control.md)，股票数据接入遵循 [ADR 0004](adr/0004-datax-evidence.md)，诊断入口见 [ADR 0005](adr/0005-observability.md)。下文描述目标行为，已实现和已评审范围见[当前进度](STATUS.md)，验收安排见[路线图](ROADMAP.md)。
 
 ## 一次研究如何延续到下次
 
@@ -44,12 +44,26 @@ flowchart TD
     Bridge --> Evidence
     Bridge --> Policy
     Entry --> Bridge
+    Entry --> Obs["Observability · Logs 与 Traces"]
+    Obs --> Local["本地 JSON 与 OpenTelemetry SDK"]
+    App -.-> Obs
+    Runtime -.-> Obs
+    Evidence -.-> Obs
+    Memory -.-> Obs
 ```
 
 - 领域模块通过稳定标识和版本关联。应用层协调跨模块工作，领域规则不导入 Runtime，Planner 和 Critic 不调用调度器。
 - Runtime 只认识任务、预算和受限能力。应用层注入当前主体和任务可用的读取、提案、校验能力。Runtime 不解释股票语义，不直接调用领域写入、数据库或模型 SDK。适配器负责实现内层定义的接口。
 - Evidence 声明受限读取接口。组装时按场景选用 DataX 适配器、Fake Provider 或其他领域的提供方。只有具体适配器处理提供方协议。通用 Runtime、Planner、Memory 不依赖股票业务模型、DataX SDK、库表或文件格式，测试替身无需安装 DataX。
 - 外部评估程序在仓库之外消费只读导出，不参与研究决策。DataX 不导入 AgentX，二者均能脱离 XWorkspace 运行。
+
+## 如何看清一次执行
+
+图中虚线是后续模块使用统一观测入口的设计。本轮只有[合成 Demo](../src/agentx/demo.py) 和测试执行这条路径。一次研究可跨多次运行与多条 Trace。在单次运行中，按 research_id、run_id、task_id、attempt_id、call_id 关联业务。每个技术根由 SDK 生成 trace_id，每一步有独立 span_id。重试保留任务编号，更新尝试与调用编号，记录 retry_of。
+
+入口在一个 asyncio 循环中显式打开 [Observability](../src/agentx/observability.py)，向调用方传入实例。每个作用域退出时用单调时钟计算耗时，以受控字段记录正常、失败、超时或取消。业务在作用域外处理异常。JSON 用于单步排查，私有 OpenTelemetry Provider 负责父子关系。默认不导出，显式接入内存 Exporter 后以有界队列异步传递。操作范围、字段限制和关闭代价见 [ADR 0005](adr/0005-observability.md)。
+
+导出失败或队列满时允许丢失诊断。告警与整体运行指标留给后续 Metrics。预算、Checkpoint、确认调用用量、证据与研究提交依赖独立持久记录。Phase 8 核对完整链路和对外评测导出，独立评测项目暂缓。
 
 <a id="datax-consumption"></a>
 ## 股票研究怎样使用 DataX
