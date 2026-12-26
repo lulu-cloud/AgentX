@@ -4,7 +4,7 @@ AgentX 是独立的智能体平台，首个应用是股票研究。它要能接�
 
 举个例子。上次研究认为某公司利润增长可能来自一次性收益。新财报发布后，AgentX 应当找回这个疑问，核对利润构成，给出支持或反驳它的原文依据。缺少资料时，保留问题和下一次检查条件。
 
-**Phase 2 已接入证据提取和评估。** 一条材料可以同时支持一种假设、反对另一种假设。下一季可以重新评估，保留旧判断及原始依据。[当前进度与评审状态](docs/STATUS.md)单列。真实模型适配已经过离线 HTTP 替身测试，未使用真实账号或验证模型效果。
+**Phase 2 已接入证据提取和评估。** 一条材料可以同时支持一种假设、反对另一种假设。下一季可以重新评估，保留旧判断及原始依据。[当前进度与评审状态](docs/STATUS.md)单列。第四轮增加[本机 Codex 与 DataX 冻结材料实验](docs/STUDY.md)。默认演示和 CI 仅用替身。Codex 实验与单独计费的 HTTP 适配器权限分开。
 
 ## 两次研究如何共用一套证据
 
@@ -20,7 +20,7 @@ uv run --locked --offline python -m agentx.evidence_demo --wrong-quote --trace
 
 加 `--wrong-quote` 可以看到错误引用在首次校验时被拒绝，第二次核对通过后才登记。`--trace` 在标准错误输出受控 JSON，校验可以同时出现 `result=ok` 和 `business_decision=rejected`。修正后仍有一段缺少上文，首次有效提取和入档都标为 `mixed`。终端标准输出展示获准的虚构材料。
 
-- [跟着一次业务执行读源码](docs/EVIDENCE.md)包含输入、实际 Prompt、JSON Schema、失败修正、数据库和另获付费授权后才可使用的真实入口。
+- [跟着一次业务执行读源码](docs/EVIDENCE.md)包含输入、实际 Prompt、JSON Schema、失败修正、数据库和另获付费授权后才可使用的 HTTP 入口。
 - [DataX 四份合成样例回归](tests/test_datax_sample.py)使用固定提供方版本，单独验证旧价 20 与新指标输入 21。运行 `uv run --locked --offline pytest -q tests/test_datax_sample.py`，无需安装 DataX。
 - [持续研究与按需阅读](docs/adr/0007-continuous-research.md)是后续架构。当前没有实时接入、完整研究档案、监测、自动检索、Agent Runtime 或交易能力。
 

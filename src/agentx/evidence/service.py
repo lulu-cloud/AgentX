@@ -18,6 +18,20 @@ from agentx.llm import Limits, Provider, Session, fingerprint
 from agentx.observability import Observability
 
 
+def _check_window(review: Review, source: Source) -> None:
+    window = review.reconstruction
+    if window is None:
+        if source.disclosed_on is not None:
+            raise Rejected("date-only visibility requires reconstruction")
+        return
+    if (
+        source.disclosed_on is None
+        or source.disclosed_on > window.cutoff
+        or source.effective_on > window.cutoff
+    ):
+        raise Rejected("outside reconstruction window")
+
+
 def _distinct(sources: Iterable[Source], history: History):
     seen = {e.source.group: e.source for e in history.entries.values()}
     new, aliases, revisions = {}, [], {}
@@ -132,9 +146,13 @@ class EvidenceService:
 
         with self.obs.span("evidence.read"):
             sources = tuple(scope.read(ref) for ref in review.incoming)
+            for source in sources:
+                _check_window(review, source)
             new, aliases = _distinct(sources, history)
             _events(review, history, new)
             prior = tuple(history.entries[ref] for ref in review.recall)
+            for item in prior:
+                _check_window(review, item.source)
             dependencies = dict.fromkeys(
                 (
                     *review.recall,

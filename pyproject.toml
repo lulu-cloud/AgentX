@@ -5,7 +5,7 @@ description = "AgentX continuous research system"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "pydantic>=2.10,<3",
+    "pydantic>=2.12,<3",
     "SQLAlchemy[asyncio]>=2.0,<2.1",
     "alembic>=1.14,<2",
     "asyncmy>=0.2.10,<0.3",

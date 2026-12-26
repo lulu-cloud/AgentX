@@ -97,6 +97,24 @@ def _segments(sources: tuple[Source, ...]):
         yield group
 
 
+def _window(review: Review) -> dict:
+    if window := review.reconstruction:
+        return {
+            "retrospective_only": True,
+            "cutoff": window.cutoff.isoformat(),
+            "limits": window.limits,
+        }
+    return {}
+
+
+def _timing(review: Review, source: Source) -> dict:
+    if review.reconstruction:
+        return {
+            "disclosed_on": source.disclosed_on.isoformat() if source.disclosed_on else None
+        }
+    return {"published_at": source.published_at.isoformat()}
+
+
 async def extract(
     review: Review,
     sources: tuple[Source, ...],
@@ -107,6 +125,7 @@ async def extract(
     for group in _segments(sources):
         # No current opinion, expected direction or history in the extractor input.
         data = {
+            **_window(review),
             "topic": review.topic,
             "passages": [
                 dict(
@@ -119,6 +138,7 @@ async def extract(
                     document=s.document,
                     quality=s.quality,
                     text=s.passage,
+                    **(_timing(review, s) if review.reconstruction else {}),
                 )
                 for s in group.values()
             ],
@@ -170,7 +190,7 @@ async def assess(
     refs = tuple(e.source.ref for e in relevant)
     data = {
         "topic": review.topic,
-        "as_of": review.as_of.isoformat(),
+        **(_window(review) or {"as_of": review.as_of.isoformat()}),
         "hypotheses": [h.model_dump() for h in review.hypotheses],
         "evidence": [
             dict(
@@ -181,7 +201,7 @@ async def assess(
                 section=e.source.section,
                 period=e.source.period,
                 effective_on=e.source.effective_on.isoformat(),
-                published_at=e.source.published_at.isoformat(),
+                **_timing(review, e.source),
                 quote=e.source.excerpt,
                 kind=e.kind,
                 interpretation=e.interpretation,

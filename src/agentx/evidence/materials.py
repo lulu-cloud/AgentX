@@ -76,6 +76,9 @@ class Source(Frozen):
     period: Label
     effective_on: date
     source_at: Moment | None
+    # Date-only public disclosure. Never forge a clock time or a collection timestamp.
+    # Omit absent additions so pre-existing pins and batch digests stay valid.
+    disclosed_on: date | None = Field(default=None, exclude_if=lambda value: value is None)
     fetched_at: Moment | None
     available_at: Moment
     published_at: Moment
@@ -91,8 +94,15 @@ class Source(Frozen):
         known = [moment for moment in timeline if moment is not None]
         if sorted(known) != known:
             raise Rejected("invalid chronology")
+        if self.disclosed_on is not None and (
+            self.source_at is not None or self.disclosed_on > self.available_at.date()
+        ):
+            raise Rejected("invalid date-only disclosure")
         if self.passage is not None and (
-            not self.passage.strip() or not self.page or not self.paragraph or None in timeline
+            not self.passage.strip()
+            or not self.page
+            or not self.paragraph
+            or (None in timeline and self.disclosed_on is None)
         ):
             raise Rejected("missing passage, location or source time")
         if self.fact is not None and self.effective_on > self.available_at.date():

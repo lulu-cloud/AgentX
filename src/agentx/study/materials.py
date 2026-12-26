@@ -1,0 +1,391 @@
+"""Consume the provider's read-only report export. No PDF extraction or price calculations."""
+
+import re
+from datetime import UTC, date, datetime, timedelta, timezone
+from hashlib import sha256
+from pathlib import Path
+from typing import Annotated, Literal, Self
+
+from pydantic import Field, model_validator
+
+from agentx.evidence.materials import (
+    Fact,
+    Frozen,
+    Key,
+    Label,
+    Moment,
+    Positive,
+    Rejected,
+    Scope,
+    Source,
+)
+from agentx.evidence.records import Hypothesis, Reconstruction, Review
+from agentx.llm import decode, encode, fingerprint
+
+type Hash = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+type Symbol = Annotated[str, Field(pattern=r"^[0-9]{6}\.(SZ|SH)$")]
+type DecimalText = Annotated[str, Field(pattern=r"^-?[0-9]{1,24}(\.[0-9]{1,12})?$")]
+
+MARKET_TZ = timezone(timedelta(hours=8))
+LIMITS = (
+    "仅供事后重建。披露日期精度为日，行情剔除披露当天，前复权时因子历史未知，未复权时可能受除权影响，不能回测。"
+    "ratio 为小数比率。行情仅能描述同期现象，不可证明经营变化或财报导致涨跌。"
+    "财务流量为累计，余额为期末。请结合反例及新增材料说明旧判断是否变化及原因。"
+)
+
+
+class Package(Frozen):
+    path: Annotated[str, Field(min_length=1, max_length=4096)]
+    sha256: Hash
+
+
+class Choice(Frozen):
+    ref: Key
+    reason: Label
+
+
+class Plan(Frozen):
+    symbol: Symbol
+    company: Label
+    packages: Annotated[tuple[Package, ...], Field(min_length=1, max_length=4)]
+    research: Positive
+    run: Positive
+    as_of: Moment
+    cutoff: date
+    topic: Label
+    hypotheses: tuple[Hypothesis, Hypothesis]
+    proposed_at: Moment
+    hypotheses_source: Label
+    incoming: Annotated[tuple[Choice, ...], Field(min_length=1, max_length=8)]
+    recall: Annotated[tuple[Choice, ...], Field(max_length=7)] = ()
+
+    @model_validator(mode="after")
+    def consistent(self) -> Self:
+        if (
+            self.proposed_at > self.as_of
+            or self.cutoff > self.as_of.astimezone(MARKET_TZ).date()
+        ):
+            raise Rejected("invalid study times")
+        if len(self.incoming + self.recall) > 8:
+            raise Rejected("too many source-hypothesis pairs")
+        return self
+
+    def review(self) -> Review:
+        return Review(
+            research=self.research,
+            run=self.run,
+            as_of=self.as_of,
+            topic=self.topic,
+            incoming=tuple(choice.ref for choice in self.incoming),
+            recall=tuple(choice.ref for choice in self.recall),
+            hypotheses=self.hypotheses,
+            reconstruction=Reconstruction(
+                cutoff=self.cutoff,
+                limits=LIMITS,
+                proposed_at=self.proposed_at,
+                hypotheses_source=self.hypotheses_source,
+                selection_digest=fingerprint(self.model_dump(mode="json")),
+            ),
+        )
+
+
+class Report(Frozen):
+    version: Literal["research.report.v1"] = Field(alias="schema")
+    symbol: Symbol
+    company: Label
+    document: Annotated[str, Field(pattern=r"^[0-9]{1,20}$")]
+    period: Literal["2025FY", "2026Q1", "2026H1", "2026Q3"]
+    effective_on: date
+    disclosed_on: date
+    cutoff: date
+    pdf_sha256: Hash
+    parser: Label
+    available_at: Moment
+    published_at: Moment
+    retrospective_only: Literal[True]
+    outline: tuple[dict, ...]
+    passages: tuple[dict, ...]
+    facts: tuple[dict, ...]
+    market: dict | None
+
+    def check(self, plan: Plan) -> None:
+        ends = {
+            "2025FY": "2025-12-31",
+            "2026Q1": "2026-03-31",
+            "2026H1": "2026-06-30",
+            "2026Q3": "2026-09-30",
+        }
+        if (
+            self.symbol != plan.symbol
+            or self.company != plan.company
+            or self.effective_on.isoformat() != ends[self.period]
+            or not self.effective_on < self.disclosed_on <= self.cutoff <= plan.cutoff
+            or self.disclosed_on > self.available_at.astimezone(MARKET_TZ).date()
+            or not self.available_at <= self.published_at <= plan.as_of
+        ):
+            raise Rejected("report identity or visibility")
+
+
+class Location(Frozen):
+    ref: Key
+    page: Positive
+    section: Label
+    locator: Label
+
+
+class Passage(Location):
+    paragraph: Positive
+    text: Annotated[str, Field(min_length=1, max_length=1200)]
+    quality: Literal["valid", "insufficient"]
+
+
+class Observation(Location):
+    metric: Key
+    label: Label
+    value: DecimalText
+    unit: Literal["元", "%", "倍", "百分点"]
+    period: str
+    lineage: tuple[str, ...]
+    quality: Literal["valid"]
+
+
+def _document(report: Report, row: dict, *, passage: bool) -> Source:
+    item = (Passage if passage else Observation).model_validate_json(encode(row))
+    prefix = f"d{report.document}.{report.pdf_sha256[:16]}"
+    locator = f"{report.document}.pdf#page={item.page}&"
+    fact = paragraph = text = None
+    if isinstance(item, Passage):
+        paragraph, text = item.paragraph, item.text
+        slot = f"p{item.page}.{paragraph}"
+        if item.locator != f"{locator}paragraph={paragraph}":
+            raise Rejected("passage locator")
+    else:
+        slot = f"f.{item.metric}"
+        cell = re.escape(report.document) + r"\.pdf#page=[1-9]\d*&row=\d+&column=\d+"
+        if (
+            item.period != report.period
+            or not item.locator.startswith(locator)
+            or item.locator not in item.lineage
+            or not all(re.fullmatch(cell, loc) for loc in item.lineage)
+        ):
+            raise Rejected("financial fact locator")
+        fact = Fact(label=item.label, value=item.value, unit=item.unit, lineage=item.lineage)
+    if item.ref != f"{prefix}.{slot}":
+        raise Rejected("unstable financial reference")
+    return Source(
+        ref=item.ref,
+        origin=report.document,
+        slot=slot,
+        revision=1,
+        document=report.document,
+        snapshot=report.pdf_sha256,
+        section=item.section,
+        page=item.page,
+        paragraph=paragraph,
+        locator=item.locator,
+        subject=f"{report.symbol} {report.company}",
+        period=report.period,
+        effective_on=report.effective_on,
+        source_at=None,
+        disclosed_on=report.disclosed_on,
+        fetched_at=None,
+        available_at=report.available_at.astimezone(MARKET_TZ),
+        published_at=report.published_at,
+        quality=item.quality,
+        passage=text,
+        fact=fact,
+    )
+
+
+class PriceFile(Frozen):
+    version: Literal["market.v1"] = Field(alias="schema")
+    symbol: Symbol
+    disclosed_on: date
+    cutoff: date
+    retrospective_only: Literal[True]
+    basis: Literal["forward", "unadjusted"]
+    source: Literal["archive", "tencent_unadjusted_daily"]
+    file: Label
+    file_sha256: Hash
+    snapshot: Hash
+    calendar: Label
+    fetched_at: Moment | None = None
+    imported_at: Moment
+    computed_at: Moment
+    simulated: Literal[False]
+    metrics: tuple[dict, ...]
+
+
+class PriceInput(Frozen):
+    day: date
+    line: Positive
+    end_line: Positive
+    row_sha256: Hash
+    close: DecimalText
+    value: DecimalText
+    provider: str | None
+    channel: Literal["archive", "tencent_unadjusted_daily"]
+    json_pointer: Annotated[str, Field(pattern=r"^/bars/[0-9]+$")] | None = None
+    basis: Literal["forward", "unadjusted"]
+
+
+class Metric(Frozen):
+    name: Key
+    day: date
+    start: date
+    value: DecimalText
+    unit: Literal["ratio", "CNY", "share"]
+    definition: Label
+    quality: tuple[Literal["ok"]]
+    inputs: Annotated[tuple[PriceInput, ...], Field(min_length=1, max_length=64)]
+
+
+def _market(report: Report, row: dict) -> Source:
+    archive = PriceFile.model_validate_json(encode(report.market))
+    item = Metric.model_validate_json(encode(row))
+    raw = archive.source == "tencent_unadjusted_daily"
+    expected_file = report.symbol + (".json" if raw else "_daily.csv")
+    if (
+        archive.file != expected_file
+        or raw != (archive.basis == "unadjusted")
+        or (archive.fetched_at and archive.fetched_at > archive.imported_at)
+        or any(
+            line.channel != archive.source
+            or line.basis != archive.basis
+            or (line.json_pointer is not None) != raw
+            or (raw and line.provider != archive.source)
+            or (not raw and line.provider not in (None, "tencent_close_snapshot"))
+            for line in item.inputs
+        )
+    ):
+        raise Rejected("inconsistent price source")
+    basis = "未复权" if raw else "前复权"
+    dates = [line.day for line in item.inputs]
+    before = item.name.startswith("PRE_") and item.day < report.disclosed_on
+    after = item.name.startswith("POST_") and item.start > report.disclosed_on
+    if (
+        (archive.symbol, archive.disclosed_on, archive.cutoff)
+        != (report.symbol, report.disclosed_on, report.cutoff)
+        or not (before or after)
+        or not archive.imported_at <= archive.computed_at <= report.published_at
+        or dates != sorted(set(dates))
+        or (dates[0], dates[-1]) != (item.start, item.day)
+        or item.day > archive.cutoff
+        or any(line.end_line < line.line for line in item.inputs)
+    ):
+        raise Rejected("price identity or event window")
+    # Same security and disclosure date can refer to both FY and Q1 publications.
+    # Use one observation group even when DataX exports two different report files.
+    group = fingerprint([archive.symbol, str(archive.disclosed_on), archive.snapshot])
+    return Source(
+        ref=f"{report.document}.{item.name}",
+        origin=group,
+        slot=item.name,
+        revision=1,
+        document=archive.file_sha256,
+        snapshot=archive.snapshot,
+        section=item.definition,
+        page=None,
+        paragraph=None,
+        locator=f"{archive.file}#{item.start}/{item.day}",
+        subject=f"{report.symbol} {report.company}",
+        period=f"{item.start} 至 {item.day}",
+        effective_on=item.day,
+        source_at=None,
+        disclosed_on=report.disclosed_on,
+        fetched_at=archive.fetched_at,
+        available_at=archive.computed_at.astimezone(MARKET_TZ),
+        published_at=report.published_at,
+        quality="valid",
+        passage=None,
+        fact=Fact(
+            label=f"{item.name}（{basis}）",
+            value=item.value,
+            unit=item.unit,
+            lineage=tuple(encode(line.model_dump(mode="json")) for line in item.inputs),
+        ),
+    )
+
+
+def _read(path: Path, size: int, digest: str | None = None) -> bytes:
+    if not path.is_absolute() or not path.is_file() or path.is_symlink():
+        raise Rejected("local file required")
+    with path.open("rb") as stream:
+        raw = stream.read(size + 1)
+    if len(raw) > size or (digest is not None and sha256(raw).hexdigest() != digest):
+        raise Rejected("file size or digest")
+    return raw
+
+
+class PackageReader:
+    """Check original bytes on every use. Never substitute a new file at an old path."""
+
+    def __init__(self, plan_path: Path, *, allow_model: bool):
+        self.path = plan_path
+        raw = _read(plan_path, 64_000)
+        self.digest = sha256(raw).hexdigest()
+        self.plan = plan = Plan.model_validate_json(encode(decode(raw.decode())))
+        if plan.as_of > datetime.now(UTC):
+            raise Rejected("study in future")
+        self.review = plan.review()
+        self.allow_model = allow_model
+        self._index: dict[str, tuple[Package, Report, str, dict]] = {}
+        self.reports: dict[str, Report] = {}
+        for package in plan.packages:
+            data = _read(Path(package.path), 32_000_000, package.sha256)
+            report = Report.model_validate_json(encode(decode(data.decode())))
+            report.check(plan)
+            if report.document in self.reports:
+                raise Rejected("ambiguous document")
+            self.reports[report.document] = report
+            for kind, rows in (
+                ("passage", report.passages),
+                ("fact", report.facts),
+                ("market", report.market["metrics"] if report.market else ()),
+            ):
+                for row in rows:
+                    ref = f"{report.document}.{row['name']}" if kind == "market" else row["ref"]
+                    if ref in self._index:
+                        raise Rejected("ambiguous source")
+                    self._index[ref] = (package, report, kind, row)
+
+    def scope(self) -> Scope:
+        return Scope(self, self.review.research, self.review.purpose, self.review.as_of)
+
+    def read(
+        self, ref: str, *, research: int, purpose: str, as_of: datetime, share: bool
+    ) -> Source:
+        if (
+            research != self.review.research
+            or purpose != "research"
+            or as_of != self.review.as_of
+            or (
+                share
+                and (
+                    not self.allow_model or ref not in self.review.incoming + self.review.recall
+                )
+            )
+        ):
+            raise PermissionError("study access denied")
+        if ref not in self._index:
+            raise Rejected("missing requested ref")
+        package, report, kind, row = self._index[ref]
+        _read(self.path, 64_000, self.digest)
+        _read(Path(package.path), 32_000_000, package.sha256)
+        if kind == "market":
+            return _market(report, row)
+        return _document(report, row, passage=kind == "passage")
+
+    def selected(self) -> tuple[Source, ...]:
+        refs = self.review.incoming + self.review.recall
+        scope = self.scope()
+        sources = tuple(scope.read(ref) for ref in refs)
+        texts = [s for s in sources if s.passage and s.ref in self.review.incoming]
+        # Match Evidence's existing extraction grouping. Do not truncate text to fit.
+        if (
+            not texts
+            or len(texts) > 2
+            or sum(len(encode(s.model_dump(mode="json")).encode()) for s in texts) > 6000
+        ):
+            raise Rejected("choose one or two short incoming passages")
+        return sources

@@ -27,6 +27,8 @@ __all__ = ["AsyncSpanExporter", "MemoryExporter", "Observability", "Usage"]
 # Only code-reviewed names, never dynamic labels, caller paths, messages or payloads.
 _MODULES = {
     "research.run": "agentx.demo",
+    "study.run": "agentx.study",
+    "study.archive": "agentx.study",
     "load_context": "agentx.demo",
     "query_data": "agentx.demo",
     "calculate_metric": "agentx.demo",

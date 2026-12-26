@@ -79,6 +79,9 @@ class Limits(BaseModel):
     output_tokens: int = Field(default=6_000, ge=16, le=16_000)
     tokens: int = Field(default=90_000, ge=1, le=1_000_000)
     timeout_s: float = Field(default=60, gt=0, le=180)
+    # CLI sessions may add runner context and omit a resolved model identifier.
+    overhead_tokens: int = Field(default=512, ge=512, le=64_000, exclude_if=lambda n: n == 512)
+    allow_unreported_model: bool = Field(default=False, exclude_if=lambda flag: not flag)
 
 
 @dataclass(frozen=True)
@@ -213,7 +216,7 @@ class Session:
             size = len(wire.encode())
             if size > self.limits.input_bytes:
                 raise ModelError("context")
-            reserved = size + 512 + request.output_tokens
+            reserved = size + self.limits.overhead_tokens + request.output_tokens
             if self._calls >= self.limits.max_calls or self.remaining < reserved:
                 raise ModelError("budget")
             self._calls += 1
@@ -262,7 +265,10 @@ class Session:
                     elif any(n is not None for n in counts):
                         raise ModelError("response")
                     if (
-                        response_model is None
+                        (
+                            response_model is None
+                            and not (self.limits.allow_unreported_model and reply.model is None)
+                        )
                         or type(reply.text) is not str
                         or type(reply.status) is not str
                         or reply.status

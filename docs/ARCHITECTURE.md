@@ -76,6 +76,23 @@ flowchart TD
 
 [ADR 0006](adr/0006-evidence.md) 规定调用预算、权限复验、并发占用、版本保护和异常恢复。只在短事务内写业务数据，模型网络等待不持有事务。`History` 重建本研究的小规模证据历史，依据追加事件分辨撤回、失效、过时、当前无关、补充和更正。旧引用的可访问性另按现行授权判断，关联评估能单独标记需复查。尚无研究档案写入、自动研究循环或全局预算。[本地演示](EVIDENCE.md)和真实适配的离线验证共用业务代码。
 
+## 第四轮已实现的本机研究路径
+
+[ADR 0008](adr/0008-local-study.md)把研究日期、披露日期和实际读包时间分开。应用持有经批准的研究选择，模型仅取得逐次选择的字段。选取上次证据时保留其身份，新评估追加版本。30 次占位只对操作人固定的本轮目录生效。完整调用和归档规则见[本机实验](STUDY.md)。
+
+```mermaid
+flowchart LR
+    Plan[本次研究计划] --> Reader[PackageReader]
+    Export[冻结包和外部摘要] --> Reader
+    Reader --> Review[EvidenceService]
+    Review --> Session[结构化 Session]
+    Session --> CLI[受限 CodexCLI]
+    Review --> Journal[Journal 与 MySQL]
+    CLI --> Local[私有调用档案]
+    Journal --> Reopen[回读与核对]
+    Reopen --> Report[本地研究报告]
+```
+
 ## 主动研究与被动复核的边界
 
 [ADR 0007](adr/0007-continuous-research.md) 描述以下目标行为，尚未实现。用户、Agent、Evidence 和普通工具可以主动通过应用层授权适配器读取 DataX。Research Monitor 负责被动入口，订阅经批准的变化条件或复查期限。优先考虑定时轮询与 MySQL 持久化任务，订阅、游标、重复事件合并和中断恢复都要能追踪。无需长期运行模型循环。

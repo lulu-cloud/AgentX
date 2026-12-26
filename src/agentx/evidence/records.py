@@ -1,6 +1,7 @@
 """Immutable business records. A hypothesis is a versioned input, never modified here."""
 
 from collections.abc import Iterable
+from datetime import date
 from typing import Annotated, Literal, Self
 
 from pydantic import Field, model_validator
@@ -41,6 +42,16 @@ class Event(Frozen):
     related: Key | None = None
 
 
+class Reconstruction(Frozen):
+    """Business cutoff distinct from the time we can actually read the snapshot."""
+
+    cutoff: date
+    limits: Label
+    selection_digest: Key
+    proposed_at: Moment
+    hypotheses_source: Label
+
+
 class Review(Frozen):
     research: Positive
     run: Positive
@@ -52,9 +63,14 @@ class Review(Frozen):
     events: Annotated[tuple[Event, ...], Field(max_length=24)] = ()
     links: Annotated[tuple[Link, ...], Field(max_length=24)] = ()
     purpose: Literal["research"] = "research"
+    reconstruction: Reconstruction | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def distinct(self) -> Self:
+        if self.reconstruction and self.reconstruction.proposed_at > self.as_of:
+            raise Rejected("hypotheses from future")
         if not (self.incoming or self.recall or self.events):
             raise Rejected("empty review")
         refs = self.incoming + self.recall
