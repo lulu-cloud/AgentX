@@ -4,6 +4,7 @@ No new PDF parsing, fallback data, or replacement facts. Unrecognized layouts st
 """
 
 import re
+import unicodedata
 from decimal import ROUND_HALF_UP, Context, Decimal, localcontext
 
 from agentx.evidence.materials import Rejected, Source
@@ -79,10 +80,23 @@ _NUMBERING = re.compile(rf"{_ORDINAL}[、.][（(]?{_ORDINAL}[）)]?")
 _NOTE_SECTION = re.compile(
     r"(?:[0-9]+、)?(?:主要)?(?:财务数据|财务指标|现金流量)?(?:同比)?变动(?:情况|说明)"
 )
-_OTHER_SCOPE = re.compile(
-    r"母公司|本部|个别报表|单体|单季|上期|上年|上季|前期|[0-9]{4}年|单位|币种|"
-    r"[万亿千美港]元|资产负债表|利润表"
+_BASE_PERIOD = r"(?:上年(?:度)?|去年)(?:同期)?"
+_COMPARISON = re.compile(
+    rf"(?:与|和|同){_BASE_PERIOD}(?:相比|比较|对比)|(?:较|比|相比于?|对比){_BASE_PERIOD}"
 )
+_OTHER_SCOPE = re.compile(
+    r"母公司|本部|(?:子|孙|分|联营|合营|参股)(?:公司|企业)|分部|个别报表|单体|非合并|未合并|"
+    r"(?:本|单|当|前|上|下|第?[一二三四1-4])季|[Qq][1-4]|(?:当|单|本|上)月|"
+    r"上期|上年|去年|前期|[0-9]{4}年|单位|币种|美元|港元|资产负债表|利润表|"
+    r"(?<![0-9零一二两三四五六七八九十百千万])[万亿千]元"
+)
+
+
+def _conflicting_scope(prefix: str) -> bool:
+    # Strip only explicit comparisons. A prior period acting as the subject
+    # or a narrower reporting entity still conflicts, even with matching values.
+    text = "".join(unicodedata.normalize("NFKC", prefix).split())
+    return bool(_OTHER_SCOPE.search(_COMPARISON.sub("", text)))
 
 
 def check_cash_table(
@@ -156,7 +170,6 @@ def _check_note(notes, net, out_change, current, previous):
     if (
         len({(s.page, s.section) for s in notes}) != 1
         or not _NOTE_SECTION.fullmatch(left.section)
-        or _OTHER_SCOPE.search(left.passage)
         or left.page == net.page
         or middle.paragraph != left.paragraph + 1
         or right.paragraph != middle.paragraph + 1
@@ -168,6 +181,8 @@ def _check_note(notes, net, out_change, current, previous):
         _PURCHASE + r"同比(增加|减少)约([0-9]{1,16}\.[0-9]{2})亿元。$",
         left.passage + right.passage,
     )
+    if note and _conflicting_scope(note.string[: note.start()]):
+        raise Rejected("conflicting explanatory scope")
     if (
         middle.passage != f"{net.passage} {percent}%"
         or not note

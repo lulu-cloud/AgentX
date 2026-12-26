@@ -118,6 +118,50 @@ def test_wrong_cash_meaning_rejected_before_model(tmp_path, mutation):
         preview(PackageReader(cash_plan(tmp_path, mutation), allow_model=False))
 
 
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "仅为下属子公司",
+        "分公司单独列示，",
+        "联营企业",
+        "本季度",
+        "第三季度",
+        "当 季",
+        "去年同期",
+        "上年同期",
+        "与上年同期相比，本季度",
+        "与去年同期相比，子公司",
+        "与上年同期相比，去年同期",
+        "以万元为单位，",
+    ],
+)
+def test_note_scope_rejected_despite_matching_amount(tmp_path, prefix):
+    def alter(data):
+        data["passages"][-3]["text"] = prefix + "购买"
+
+    with pytest.raises(Rejected, match="explanatory"):
+        preview(PackageReader(cash_plan(tmp_path, alter), allow_model=False))
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "本期合并口径，",
+        "与上年同期相比，",
+        "同去年同期比较，报告期内",
+        "本期较上年同期增加，",
+        "相比去年同期，",
+        "本期原料成本增加约两亿元，",
+    ],
+)
+def test_prior_comparator_and_yi_yuan_explanation_keep_consolidated_scope(tmp_path, prefix):
+    def alter(data):
+        data["passages"][-3]["text"] = prefix + "购买"
+
+    reader = PackageReader(cash_plan(tmp_path, alter), allow_model=False)
+    assert preview(reader)["reading_limits"]["additional_grants"] == 8
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("swap", [True, False])
 async def test_group_only_with_verified_matches_and_rejected_swap(tmp_path, swap):
