@@ -245,7 +245,9 @@ def _parse(out: bytes, diagnostic: dict) -> Reply:
     for event in events:
         kind = event.get("type")
         if kind in ("error", "turn.failed"):
-            diagnostic["failure"] = _error_category(encode(event).encode())
+            diagnostic["failure"] = _error_category(
+                encode(event).encode(), exit_code=diagnostic.get("exit_code", 0)
+            )
             raise ModelError("transport")
         if (
             event.get("error") is not None
@@ -305,7 +307,7 @@ def _parse(out: bytes, diagnostic: dict) -> Reply:
     return Reply(answer, model, usage.get("input_tokens"), usage.get("output_tokens"))
 
 
-def _error_category(stderr: bytes, stdout: bytes = b"") -> str:
+def _error_category(stderr: bytes, stdout: bytes = b"", *, exit_code: int) -> str:
     for line in stdout.splitlines():
         try:
             event = decode(line.decode())
@@ -336,7 +338,7 @@ def _error_category(stderr: bytes, stdout: bytes = b"") -> str:
     ):
         if token in stderr:
             return label
-    return "nonzero_exit"
+    return "nonzero_exit" if exit_code != 0 else "cli_event_error"
 
 
 class CodexCLI:
@@ -437,7 +439,7 @@ class CodexCLI:
             out, err = await _invoke(argv, cwd, stdin.encode(), diagnostic)
         if diagnostic["exit_code"] != 0:
             _events(out, diagnostic)
-            diagnostic["failure"] = _error_category(err, out)
+            diagnostic["failure"] = _error_category(err, out, exit_code=diagnostic["exit_code"])
             raise ModelError("transport")
         reply = _parse(out, diagnostic)
         preserve(

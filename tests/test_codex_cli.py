@@ -289,3 +289,53 @@ async def test_contradictory_completion_is_metered_but_rejected(tmp_path, update
     assert not (cli.directory / "001/response.json").exists()
     diagnostic = (cli.directory / "001/status.json").read_text()
     assert "contradictory_event" in diagnostic and "hidden" not in diagnostic
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "kind", "message", "category"),
+    [
+        (0, "error", "opaque", "cli_event_error"),
+        (0, "turn.failed", "opaque", "cli_event_error"),
+        (0, "error", "invalid schema", "schema"),
+        (3, "error", "opaque", "nonzero_exit"),
+    ],
+)
+async def test_cli_error_then_final_answer_retains_usage_but_never_the_answer(
+    tmp_path, code, kind, message, category
+):
+    usage = {"input_tokens": 127, "output_tokens": 24, "cached_input_tokens": 30}
+    events = [
+        dict(type="thread.started"),
+        dict(type="turn.started"),
+        dict(type=kind, message=message + " PRIVATE_ERROR"),
+        dict(
+            type="item.completed",
+            item=dict(type="agent_message", phase="final_answer", text="PRIVATE_ANSWER"),
+        ),
+        dict(type="turn.completed", usage=usage),
+    ]
+    cli = provider(
+        tmp_path,
+        f"sys.stdout.buffer.write({lines(events)!r})\n"
+        f"print('PRIVATE_STDERR', file=sys.stderr)\nsys.exit({code})",
+    )
+    reply = await cli.generate(REQUEST)
+    assert reply.status == "response" and reply.text == ""
+    assert (reply.input_tokens, reply.output_tokens) == (127, 24)
+    assert cli.slots == [1]
+    slot = cli.directory / "001"
+    status = json.loads((slot / "status.json").read_text())
+    assert status["exit_code"] == code and status["outcome"] == "transport"
+    assert status["events"] == [
+        "thread.started",
+        "turn.started",
+        kind,
+        "item.completed/agent_message/final_answer",
+        "turn.completed",
+    ]
+    assert status["terminal"] == [kind, "turn.completed"]
+    assert status["usage"] == usage
+    assert not (slot / "response.json").exists()
+    assert all("PRIVATE_" not in path.read_text() for path in slot.iterdir())
+    assert status["failure"] == category
