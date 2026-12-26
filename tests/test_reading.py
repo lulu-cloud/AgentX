@@ -513,7 +513,17 @@ async def test_same_year_does_not_exempt_numbers_dates_or_links(question):
 )
 @pytest.mark.parametrize(
     "quantity",
-    ["分三期", "两个星期", "三百箱", "五个自然日", "一个半月", "两张发票", "四个客户"],
+    [
+        "分三期",
+        "两个星期",
+        "三百箱",
+        "五个自然日",
+        "一个半月",
+        "两张发票",
+        "四个客户",
+        pytest.param("库存等级\N{ROMAN NUMERAL THREE}", id="numeric-before-nfkc"),
+        pytest.param("货架序号\N{KANGXI RADICAL ONE}", id="numeric-after-nfkc"),
+    ],
 )
 async def test_same_period_never_exempts_other_quantities(stage, field, quantity):
     script = Script()

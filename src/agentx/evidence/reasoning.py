@@ -54,9 +54,11 @@ def _reading_prose(*fields: str) -> bool:
             return False
         # Exclude unambiguous lexical uses. Any remaining numeral blocks
         # the exception, regardless of its classifier or position in the field.
-        rest = re.sub(r"一致|一次性|统一|唯一", "", unicodedata.normalize("NFKC", view))
-        if any(c.isnumeric() or c in "两俩半" for c in rest):
-            return False
+        rest = re.sub(r"一致|一次性|统一|唯一", "", view)
+        # NFKC can expose a numeral or turn a Roman numeral into plain letters.
+        for form in (rest, unicodedata.normalize("NFKC", rest)):
+            if any(c.isnumeric() or c in "两俩半" for c in form):
+                return False
     return True
 
 
