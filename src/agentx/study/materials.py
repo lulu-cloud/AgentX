@@ -509,6 +509,9 @@ class PackageReader:
         if plan.as_of > datetime.now(UTC):
             raise Rejected("study in future")
         self.review = plan.review()
+        # The digest includes selection_digest (the full plan), run, roles and window.
+        # Pin the canonical value separately from either public object.
+        self._approved_review = fingerprint(self.review.model_dump(mode="json"))
         self._share = frozenset(
             self.review.incoming
             + self.review.recall
@@ -548,6 +551,13 @@ class PackageReader:
         self.reports = MappingProxyType(headers)
         self._index = MappingProxyType(index)
 
+    def verify_review(self, review: Review) -> None:
+        """A sharing grant in one role never authorizes a different review."""
+        _read(self.path, 64_000, self.digest)
+        for current in (review, self.review, self.plan.review()):
+            if fingerprint(current.model_dump(mode="json")) != self._approved_review:
+                raise PermissionError("unapproved study review")
+
     def scope(self) -> Scope:
         return Scope(self, self.review.research, self.review.purpose, self.review.as_of)
 
@@ -580,6 +590,7 @@ class PackageReader:
         return check_cash_table(policy.table, primary, sources)
 
     def selected(self) -> tuple[Source, ...]:
+        self.verify_review(self.review)
         refs = self.review.incoming + self.review.recall
         scope = self.scope()
         sources = tuple(scope.read(ref) for ref in refs)

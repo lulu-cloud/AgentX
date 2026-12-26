@@ -85,7 +85,7 @@ uv run --locked --offline pytest -q tests/test_study.py::test_selected_sources_s
 ```sh
 uv run --locked --offline python -m agentx.study preview --plan "$PLAN"
 uv run --locked --offline python -m agentx.study run --plan "$PLAN" --root "$ARCHIVE" \
-  --confirm-local-mysql --confirm-codex --codex "$CODEX_BINARY" --model "$MODEL" --max-calls 3
+  --confirm-local-mysql --confirm-codex --codex "$CODEX_BINARY" --model "$MODEL" --max-calls 2
 uv run --locked --offline python -m agentx.study show --plan "$PLAN" --root "$ARCHIVE" \
   --confirm-local-mysql
 ```
@@ -111,7 +111,7 @@ flowchart TD
 
 1. [experiment._record](../src/agentx/study/experiment.py) 经 [EvidenceService.register](../src/agentx/evidence/service.py) 检查运行键和历史。`extract.v1` 不发送既有观点。候选须准确复制输入的主体、期间和整段原话，程序据此核对标点、单位和原始数字。无关或缺少上下文的片段以 `gaps` 留存。结构化事实直接登记，不由模型誊写数值。
 2. [assess.v1](../src/agentx/evidence/prompts.py) 按证据和假设的笛卡尔积检查完整性。解释、局限和替代原因只能给出定性文字，冲突必须指向本批其他材料。复评时只传被选择的旧材料和先前判断摘要。程序不验证商业含义和因果推理。原始回答与最终判断都要人工复核。
-3. [Session.complete](../src/agentx/llm.py) 先校验范围，再写调用意图，再次检查权限后调用 [CodexCLI.generate](../src/agentx/codex_cli.py)。`--max-calls 2` 每步一次，设为 3 时整批最多多一次格式或内容纠错。超时、进程异常、工具事件和缺少用量的错误答案不自动重发。每次上限 180 秒。输入预算 32000 字节，额外预留 32000 tokens 容纳 CLI 上下文，每次输出预算 14000 tokens，单批 240000 tokens。CLI 无本实验可用的服务端输出限额参数，收到用量后才检查超支。这些预留不代表计费。CLI 内部重连或服务内部处理次数无法据此识别。
+3. [Session.complete](../src/agentx/llm.py) 先校验范围，再写调用意图，再次检查权限后调用 [CodexCLI.generate](../src/agentx/codex_cli.py)。第五轮固定使用 `--max-calls 2`，提取和评估各至多一次，不自动重试。程序另支持显式选择 3，最多多一次格式或内容纠错。每次纠错额外消耗一个调用名额，与失败尝试一起计入 12 次总上限。超时、进程异常、工具事件和缺少用量的错误答案不自动重发。每次上限 180 秒。输入预算 32000 字节，额外预留 32000 tokens 容纳 CLI 上下文，每次输出预算 14000 tokens，单批 240000 tokens。CLI 无本实验可用的服务端输出限额参数，收到用量后才检查超支。这些预留不代表计费。CLI 内部重连或服务内部处理次数无法据此识别。
 4. `evidence_calls` 先留意图再记结果，失败也不删除。`evidence_batches`、`evidence_entries`、`evidence_assessments` 在短事务中一同提交。模型运行期间不持有事务。同一研究号和运行号的相同请求重读已有记录，不重复调用。看到孤立意图或提交状态不明时，先用原计划 `show` 并核对数据库、调用目录和失败回执。不能把未拿到结果当成未发出请求。
 5. 本轮 `$ARCHIVE/calls/001` 至 `012` 由原子建目录占位。失败、取消和崩溃均不归还。所有操作人必须使用同一根目录，不得换目录或删除占位重置计数。`request.json` 包含原始标准输入、任务指令、JSON Schema 和选定数据。`response.json` 保留成功解包的最终回答原文，包括业务校验拒绝的文本。`status.json` 记录受控状态和可用的用量。保留受控事件类型序列与终态，工具细节、推理中间过程、任意 stderr 和异常详情不入档。
 6. `$ARCHIVE/runs/研究号/运行号/001` 及后续编号分别保留每次执行的计划、运行状态、受控 `log.jsonl`、含父子 ID 与诊断计数的 `trace.json`，运行模式另有 `limits.json`。核对成功才导出 `result.json` 和 `report.md`。`result.json` 里的 `batch.attempts` 按调用序号对应原运行的 `call_slots`，`assessed_evidence` 可逐条展开来源，`previous` 保存复评旧判断。`show` 和幂等重读的新档案不新增调用。对照原运行目录看输入输出。

@@ -122,6 +122,11 @@ class EvidenceService:
 
     async def _run(self, review: Review) -> Batch:
         scope = Scope(self.reader, review.research, review.purpose, review.as_of)
+        # Some adapters grant a complete operation, not interchangeable source ids.
+        # Check it before journal access, then at each existing authorization point.
+        verify_review = getattr(scope.reader, "verify_review", None)
+        if verify_review is not None:
+            verify_review(review)
         key = fingerprint(
             [
                 review.model_dump(mode="json"),
@@ -189,6 +194,8 @@ class EvidenceService:
 
         def authorize(*, share=False):
             try:
+                if verify_review is not None:
+                    verify_review(review)
                 for pin in all_pins():
                     scope.verify(pin, share=share)
             except Rejected:

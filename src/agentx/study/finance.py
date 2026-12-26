@@ -72,6 +72,19 @@ def _amounts(s: Source, subject: str) -> tuple[Decimal, Decimal]:
     return tuple(Decimal(n.replace(",", "")) for n in row.groups())
 
 
+# An export may misread a footnote number as a section. Accept only numbering
+# debris shared by both rows, never a different title, scope, unit or period.
+_ORDINAL = r"(?:[0-9]{1,3}|[一二三四五六七八九十百]{1,5})"
+_NUMBERING = re.compile(rf"{_ORDINAL}[、.][（(]?{_ORDINAL}[）)]?")
+_NOTE_SECTION = re.compile(
+    r"(?:[0-9]+、)?(?:主要)?(?:财务数据|财务指标|现金流量)?(?:同比)?变动(?:情况|说明)"
+)
+_OTHER_SCOPE = re.compile(
+    r"母公司|本部|个别报表|单体|单季|上期|上年|上季|前期|[0-9]{4}年|单位|币种|"
+    r"[万亿千美港]元|资产负债表|利润表"
+)
+
+
 def check_cash_table(
     spec: TableRefs,
     primary: tuple[Source, ...],
@@ -91,6 +104,9 @@ def check_cash_table(
         < paid.paragraph
         < net.paragraph
         or not re.fullmatch(r"(?:[0-9]+、)?合并现金流量表", title.passage)
+        or any(s.section != title.passage for s in (title, unit, columns))
+        or paid.section != net.section
+        or (paid.section != title.passage and not _NUMBERING.fullmatch(paid.section))
         or unit.passage != "单位：元"
         or columns.passage != "项目 附注 本期金额 上期金额"
     ):
@@ -139,6 +155,8 @@ def _check_note(notes, net, out_change, current, previous):
     left, middle, right = notes
     if (
         len({(s.page, s.section) for s in notes}) != 1
+        or not _NOTE_SECTION.fullmatch(left.section)
+        or _OTHER_SCOPE.search(left.passage)
         or left.page == net.page
         or middle.paragraph != left.paragraph + 1
         or right.paragraph != middle.paragraph + 1

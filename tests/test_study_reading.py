@@ -4,11 +4,13 @@ from argparse import Namespace
 from io import StringIO
 
 import pytest
+import sqlalchemy as sa
 from test_reading import Script
 from test_study import fixed_clock as fixed_clock
 from test_study import load, mock_cli, report, write_plan
 
 from agentx.config import Settings
+from agentx.evidence import schema_v1 as db
 from agentx.evidence.materials import Rejected
 from agentx.evidence.service import EvidenceService
 from agentx.evidence.store import memory_journal
@@ -96,6 +98,13 @@ def cash_plan(tmp_path, mutate=lambda data: None):
         lambda d: d["facts"][1].update(value="-30.000000"),
         lambda d: d["facts"][1]["lineage"].__setitem__(1, "11.pdf#page=4&row=4&column=3"),
         lambda d: d["passages"][3].update(text="单位：万元"),
+        lambda d: d["passages"][3].update(section="合并资产负债表"),
+        lambda d: d["passages"][4].update(section="上期金额"),
+        lambda d: d["passages"][5].update(section="母公司现金流量表"),
+        lambda d: d["passages"][5].update(section="单位：万元"),
+        lambda d: d["passages"][5].update(section="合并利润表"),
+        lambda d: d["passages"][6].update(section="上季度现金流量表"),
+        lambda d: d["passages"][-3].update(text="母公司增加采购，购买"),
         lambda d: d["passages"][4].update(text="项目 附注 上期金额 本期金额"),
         lambda d: d["passages"][5].update(text=NET + " 420,000,000 320,000,000"),
         lambda d: d["passages"][5].update(text=PAID + " 42,000,000 320,000,000"),
@@ -215,3 +224,123 @@ async def test_new_plan_through_local_subprocess_records_authorized_context(tmp_
         assert result["batch"]["assessments"][0]["basis"] == [extra["ref"]]
         assert len(result["auxiliary"]) == 1 and result["assessments"] == 6
         assert load(root / "runs/19/1/001/limits.json")["root_slot_limit"] == 12
+
+
+@pytest.mark.parametrize(
+    "section", ["母公司现金流量表", "上季度变动说明", "合并资产负债表", "变动说明（万元）"]
+)
+def test_matching_notes_cannot_change_statement_scope(tmp_path, section):
+    def alter(data):
+        for row in data["passages"][-3:]:
+            row["section"] = section
+
+    with pytest.raises(Rejected):
+        preview(PackageReader(cash_plan(tmp_path, alter), allow_model=False))
+
+
+def test_numbering_artifacts_still_require_explicit_headers_and_balanced_values(tmp_path):
+    def noisy(data):
+        for row in data["passages"][5:7]:
+            row["section"] = "三、（二十"
+
+    assert preview(PackageReader(cash_plan(tmp_path, noisy), allow_model=False))
+
+    def broken(data):
+        noisy(data)
+        data["passages"][3]["section"] = "三、（二十"
+
+    with pytest.raises(Rejected):
+        preview(PackageReader(cash_plan(tmp_path, broken), allow_model=False))
+
+    def changed(data):
+        noisy(data)
+        data["passages"][5]["text"] = PAID + " 400,000,000 320,000,000"
+
+    with pytest.raises(Rejected):
+        preview(PackageReader(cash_plan(tmp_path, changed), allow_model=False))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "detached_note",
+        "rebound_plan",
+        "neighbor",
+        "legacy",
+        "swap_table",
+        "window",
+        "question",
+        "run",
+        "hypothesis",
+        "role",
+        "spending",
+        "digest",
+    ],
+)
+async def test_entire_review_is_bound_before_first_intent(tmp_path, mutation):
+    path = cash_plan(tmp_path)
+    plan = load(path)
+    neighbor = plan["incoming"][0]["ref"][:-1] + "2"
+    plan["reading"]["passages"] = [neighbor]
+    path.write_text(encode(plan))
+    reader = PackageReader(path, allow_model=True)
+    req = reader.review
+    policy = req.reading
+    spec = policy.table
+    window = req.reconstruction
+    changes = {
+        "detached_note": dict(incoming=(spec.notes[-1],), reading=None),
+        "rebound_plan": dict(run=req.run + 1),
+        "neighbor": dict(
+            incoming=(neighbor,), reading=policy.model_copy(update={"passages": ()})
+        ),
+        "legacy": dict(reading=None),
+        "swap_table": dict(
+            reading=policy.model_copy(
+                update={"table": spec.model_copy(update={"rows": spec.rows[::-1]})}
+            )
+        ),
+        "window": dict(reconstruction=window.model_copy(update={"cutoff": req.as_of.date()})),
+        "question": dict(topic="另一个问题"),
+        "run": dict(run=req.run + 1),
+        "hypothesis": dict(hypotheses=(req.hypotheses[0],)),
+        "role": dict(incoming=req.incoming[:-1], recall=(req.incoming[-1],)),
+        "spending": dict(reading=policy.model_copy(update={"byte_limit": 12000})),
+        "digest": dict(reconstruction=window.model_copy(update={"selection_digest": "other"})),
+    }
+    new = req.model_copy(update=changes[mutation])
+    if mutation == "rebound_plan":
+        reader.plan = reader.plan.model_copy(update={"run": new.run})
+        reader.review = new = reader.plan.review()
+    script = Script()
+    async with memory_journal() as store, Observability(Settings(), stream=StringIO()) as obs:
+        service = EvidenceService(reader, store, FakeModel(script), obs, limits(2))
+        with pytest.raises(PermissionError, match="review"):
+            await service.register(new)
+        async with store._transaction() as tx:
+            assert await tx.scalar(sa.select(sa.func.count()).select_from(db.calls)) == 0
+        assert not script.data
+        assert not (await store.history(reader.scope())).batches
+
+
+@pytest.mark.asyncio
+async def test_review_authorization_rechecked_immediately_before_intent(tmp_path, monkeypatch):
+    reader = PackageReader(cash_plan(tmp_path), allow_model=True)
+    script = Script()
+    seen = []
+
+    def review_gate(req):
+        seen.append(req)
+        if len(seen) > 1:
+            raise PermissionError("review no longer allowed")
+
+    monkeypatch.setattr(reader, "verify_review", review_gate, raising=False)
+    async with memory_journal() as store, Observability(Settings(), stream=StringIO()) as obs:
+        with pytest.raises(PermissionError, match="review"):
+            await EvidenceService(reader, store, FakeModel(script), obs, limits(2)).register(
+                reader.review
+            )
+        assert seen == [reader.review] * 2 and not script.data
+        async with store._transaction() as tx:
+            assert await tx.scalar(sa.select(sa.func.count()).select_from(db.calls)) == 0

@@ -460,6 +460,7 @@ async def test_date_only_cannot_be_reused_as_strict_visibility_or_outside_window
     from datetime import date
 
     from agentx._evidence_example import fake
+    from agentx.evidence.materials import FakeReader
     from agentx.evidence.service import EvidenceService
     from agentx.observability import Observability
 
@@ -469,9 +470,16 @@ async def test_date_only_cannot_be_reused_as_strict_visibility_or_outside_window
     early = review.reconstruction.model_copy(update={"cutoff": date(2026, 3, 24)})
     async with memory_journal() as journal:
         service = EvidenceService(reader, journal, fake(), Observability())
+        # The plan now rejects a replacement before the general date-only rule.
+        # Exercise that second guard independently on the same synthetic projection.
+        unbound = FakeReader(reader.selected(), research=review.research, allow_model=True)
+        generic = EvidenceService(unbound, journal, fake(), Observability())
         for window in (None, early):
+            changed = review.model_copy(update={"reconstruction": window})
+            with pytest.raises(PermissionError, match="review"):
+                await service.register(changed)
             with pytest.raises(Rejected, match="reconstruction"):
-                await service.register(review.model_copy(update={"reconstruction": window}))
+                await generic.register(changed)
 
 
 def test_legacy_records_and_limits_keep_their_original_digest_shape():

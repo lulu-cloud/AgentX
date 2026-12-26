@@ -96,33 +96,54 @@ def _assess_problem(
     return None
 
 
+_PARTY = r"(?:公司|管理层|报告|全文|年报|季报|半年报)"
 _DENIAL = re.compile(
-    r"(?:未(?:能|曾|有)?|没有|从未|不曾|并无|无)(?:明确|具体|直接|实际|充分|详细|公开|进一步)*"
+    r"(?:未|没有|从未|不曾|并无|无)"
+    r"(?:对[^,。;!?]{1,12}?(?:作出?|做出?|进行|予以))?"
+    r"(?:能|曾|有|作出?|做出?|进行|予以|见|发现|任何|相应|相关|明确|具体|直接|"
+    r"实际|正式|充分|详细|公开|进一步){0,6}"
     r"(?:披露|交代|说明|提[到及]|公布|透露|发生)"
-    r"|(?:公司|管理层|报告|年报|季报|全文)(?:也|并)?(?:未|没有)(?:提供|给出)"
+    rf"|{_PARTY}(?:也|并)?(?:未|没有)(?:提供|给出)"
     r"|(?:不存在|完全没有|无任何)(?:相关)?(?:证据|信息|风险)"
     r"|(?:not|never|no|n't)(?:been|any)?(?:disclos|mention|report)"
 )
 _LOCAL = re.compile(
-    r"(?:本批|片段|段落|摘录|引文|(?:本|该|本批|所给|给定|当前|当前提供的|已提供的|提供的|这些|上述)"
-    r"(?:材料|片段|段落|摘录|引文|上下文|证据|指标|观测))(?:中|内)?(?:也|并)?$"
+    r"(?:但|然而|同时|此外)?(?:在)?"
+    r"(?:(?:本|该|这段|本批|所给|给定|当前|当前提供的|已提供的|提供的|这些|上述)?"
+    r"(?:材料|片段|段落|摘录|引文|上下文|证据|指标|观测|原文|说明|附注)"
+    r"|本批|[a-z\u3400-\u9fff]{1,10}?(?:汇总项|指标|观测值))(?:中|内)?"
 )
+_CONTINUATION = re.compile(r"(?:但|却|也|亦|并|仍|且|还|尚|同时|均|则){0,3}")
 _DISCLAIMER = re.compile(
     r"(?:不能|不可|无法|不足以|不能够|不应)(?:仅)?(?:据此|由此)?"
     r"(?:断言|认定|推断|说明|证明|得出|判断|推出|认为|确定)"
-    r"(?:该)?(?:公司|管理层|报告|全文|年报|季报|半年报)?(?:并)?$"
+    rf"(?:该)?{_PARTY}?(?:对此)?(?:并)?$"
 )
 
 
 def _overreach(*fields: str) -> bool:
-    # Conservative tripwire for explicit denials, never a semantic proof.
-    # A local qualifier scopes one denial only. It cannot license another clause.
+    # A comma can continue a statement about an excerpt. Do not carry that
+    # qualifier past a new subject, a sentence boundary or into another field.
     for field in fields:
         text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", field)).casefold()
-        for match in _DENIAL.finditer(text):
-            prefix = text[: match.start()]
-            if not (_LOCAL.search(prefix) or _DISCLAIMER.search(prefix)):
-                return True
+        for sentence in re.split(r"[。.;!?！？]", text):
+            previous_local = False
+            for clause in sentence.split(","):
+                subject = _LOCAL.match(clause)
+                scoped = subject is not None and not re.search(_PARTY, subject[0])
+                local = scoped
+                for match in _DENIAL.finditer(clause):
+                    prefix = clause[: match.start()]
+                    if _DISCLAIMER.search(prefix):
+                        continue
+                    if scoped and prefix.startswith(subject[0]):
+                        prefix = prefix[subject.end() :]
+                    elif not previous_local:
+                        return True
+                    if not _CONTINUATION.fullmatch(prefix) or match[0].endswith("发生"):
+                        return True
+                    local = True
+                previous_local = local
     return False
 
 
