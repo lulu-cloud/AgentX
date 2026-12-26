@@ -2,11 +2,13 @@
 
 import re
 from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
+from types import MappingProxyType
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import BeforeValidator, Field, model_validator
 
 from agentx.evidence.materials import (
     Fact,
@@ -89,7 +91,20 @@ class Plan(Frozen):
         )
 
 
-class Report(Frozen):
+def _boolean(value: object) -> bool:
+    # Literal[True] and Literal[False] alone can match integers by equality.
+    if type(value) is not bool:
+        raise Rejected("expected a JSON boolean")
+    return value
+
+
+type Retrospective = Annotated[Literal[True], BeforeValidator(_boolean)]
+type NonSimulated = Annotated[Literal[False], BeforeValidator(_boolean)]
+
+
+class ReportHeader(Frozen):
+    """Only immutable identity and timing fields survive package construction."""
+
     version: Literal["research.report.v1"] = Field(alias="schema")
     symbol: Symbol
     company: Label
@@ -102,11 +117,7 @@ class Report(Frozen):
     parser: Label
     available_at: Moment
     published_at: Moment
-    retrospective_only: Literal[True]
-    outline: tuple[dict, ...]
-    passages: tuple[dict, ...]
-    facts: tuple[dict, ...]
-    market: dict | None
+    retrospective_only: Retrospective
 
     def check(self, plan: Plan) -> None:
         ends = {
@@ -124,6 +135,15 @@ class Report(Frozen):
             or not self.available_at <= self.published_at <= plan.as_of
         ):
             raise Rejected("report identity or visibility")
+
+
+class Report(ReportHeader):
+    """Temporary wire representation. Do not keep its mutable dictionaries in the index."""
+
+    outline: tuple[dict, ...]
+    passages: tuple[dict, ...]
+    facts: tuple[dict, ...]
+    market: dict | None
 
 
 class Location(Frozen):
@@ -149,8 +169,32 @@ class Observation(Location):
     quality: Literal["valid"]
 
 
-def _document(report: Report, row: dict, *, passage: bool) -> Source:
-    item = (Passage if passage else Observation).model_validate_json(encode(row))
+_FLOWS = (
+    "revenue",
+    "cost",
+    "profit",
+    "operating_cash_flow",
+    "rd",
+    "capex",
+    "net_interest_income",
+    "net_profit",
+)
+_BALANCES = ("receivables", "inventory", "contract_liabilities")
+# V1 projection only. DataX owns the accounting definitions and calculations.
+_FINANCE = {
+    **{name: ("元", 1) for name in (*_FLOWS, *_BALANCES, "adjusted_profit")},
+    **{f"{name}_yoy": ("%", 2) for name in _FLOWS},
+    **{f"{name}_change": ("%", 2) for name in _BALANCES},
+    "gross_margin": ("%", 2),
+    "gross_margin_delta": ("百分点", 4),
+    "net_margin": ("%", 2),
+    "net_margin_delta": ("百分点", 4),
+    "cash_profit_ratio": ("倍", 2),
+}
+
+
+def _document(report: ReportHeader, row: str, *, passage: bool) -> Source:
+    item = (Passage if passage else Observation).model_validate_json(row)
     prefix = f"d{report.document}.{report.pdf_sha256[:16]}"
     locator = f"{report.document}.pdf#page={item.page}&"
     fact = paragraph = text = None
@@ -161,11 +205,16 @@ def _document(report: Report, row: dict, *, passage: bool) -> Source:
             raise Rejected("passage locator")
     else:
         slot = f"f.{item.metric}"
-        cell = re.escape(report.document) + r"\.pdf#page=[1-9]\d*&row=\d+&column=\d+"
+        cell = (
+            re.escape(report.document)
+            + r"\.pdf#page=[1-9][0-9]*&row=[1-9][0-9]*&column=[1-9][0-9]*"
+        )
         if (
             item.period != report.period
             or not item.locator.startswith(locator)
-            or item.locator not in item.lineage
+            or _FINANCE.get(item.metric) != (item.unit, len(item.lineage))
+            or len(set(item.lineage)) != len(item.lineage)
+            or item.locator != item.lineage[0]
             or not all(re.fullmatch(cell, loc) for loc in item.lineage)
         ):
             raise Rejected("financial fact locator")
@@ -202,7 +251,7 @@ class PriceFile(Frozen):
     symbol: Symbol
     disclosed_on: date
     cutoff: date
-    retrospective_only: Literal[True]
+    retrospective_only: Retrospective
     basis: Literal["forward", "unadjusted"]
     source: Literal["archive", "tencent_unadjusted_daily"]
     file: Label
@@ -212,8 +261,7 @@ class PriceFile(Frozen):
     fetched_at: Moment | None = None
     imported_at: Moment
     computed_at: Moment
-    simulated: Literal[False]
-    metrics: tuple[dict, ...]
+    simulated: NonSimulated
 
 
 class PriceInput(Frozen):
@@ -225,7 +273,7 @@ class PriceInput(Frozen):
     value: DecimalText
     provider: str | None
     channel: Literal["archive", "tencent_unadjusted_daily"]
-    json_pointer: Annotated[str, Field(pattern=r"^/bars/[0-9]+$")] | None = None
+    json_pointer: Annotated[str, Field(pattern=r"^/bars/(0|[1-9][0-9]*)$")] | None = None
     basis: Literal["forward", "unadjusted"]
 
 
@@ -240,14 +288,58 @@ class Metric(Frozen):
     inputs: Annotated[tuple[PriceInput, ...], Field(min_length=1, max_length=64)]
 
 
-def _market(report: Report, row: dict) -> Source:
-    archive = PriceFile.model_validate_json(encode(report.market))
-    item = Metric.model_validate_json(encode(row))
+# Neither authorized source carries verified volume or turnover units in v1.
+_PRICE = {
+    **{f"PRE_{field}": ("CNY", 1) for field in ("OPEN", "HIGH", "LOW", "CLOSE")},
+    **{f"PRE_MA{n}": ("CNY", n) for n in (5, 20, 60)},
+    **{f"{side}_RETURN{n}": ("ratio", n + 1) for side in ("PRE", "POST") for n in (5, 20, 60)},
+    "PRE_VOLATILITY20": ("ratio", 21),
+    "PRE_DRAWDOWN60": ("ratio", 60),
+}
+
+
+def _price_lineage(item: Metric, archive: PriceFile) -> None:
+    if _PRICE.get(item.name) != (item.unit, len(item.inputs)):
+        raise Rejected("unsupported metric, unit or input count")
+    if (
+        len({line.provider for line in item.inputs}) != 1
+        or len({line.row_sha256 for line in item.inputs}) != len(item.inputs)
+        or len({(line.line, line.end_line, line.json_pointer) for line in item.inputs})
+        != len(item.inputs)
+    ):
+        raise Rejected("mixed or repeated price source")
+    observed = (archive.fetched_at or archive.imported_at).astimezone(MARKET_TZ)
+    if item.day > observed.date() or (item.day == observed.date() and observed.hour < 15):
+        raise Rejected("price not available when collected")
+    use_close = item.name not in {"PRE_OPEN", "PRE_LOW", "PRE_HIGH"}
+    for line in item.inputs:
+        if (
+            Decimal(line.close) <= 0
+            or Decimal(line.value) <= 0
+            or (use_close and Decimal(line.close) != Decimal(line.value))
+        ):
+            raise Rejected("price field mismatch")
+    value, last = Decimal(item.value), item.inputs[-1]
+    if (
+        (len(item.inputs) == 1 and value != Decimal(last.value))
+        or (item.unit == "CNY" and value <= 0)
+        or (item.name == "PRE_HIGH" and value < Decimal(last.close))
+        or (item.name == "PRE_LOW" and value > Decimal(last.close))
+        or (item.name == "PRE_VOLATILITY20" and value < 0)
+        or (item.name == "PRE_DRAWDOWN60" and not 0 <= value <= 1)
+        or ("_RETURN" in item.name and value < -1)
+    ):
+        raise Rejected("invalid price observation")
+
+
+def _market(report: ReportHeader, archive: PriceFile, row: str) -> Source:
+    item = Metric.model_validate_json(row)
     raw = archive.source == "tencent_unadjusted_daily"
     expected_file = report.symbol + (".json" if raw else "_daily.csv")
     if (
         archive.file != expected_file
         or raw != (archive.basis == "unadjusted")
+        or raw != (archive.fetched_at is not None)
         or (archive.fetched_at and archive.fetched_at > archive.imported_at)
         or any(
             line.channel != archive.source
@@ -274,6 +366,7 @@ def _market(report: Report, row: dict) -> Source:
         or any(line.end_line < line.line for line in item.inputs)
     ):
         raise Rejected("price identity or event window")
+    _price_lineage(item, archive)
     # Same security and disclosure date can refer to both FY and Q1 publications.
     # Use one observation group even when DataX exports two different report files.
     group = fingerprint([archive.symbol, str(archive.disclosed_on), archive.snapshot])
@@ -329,25 +422,38 @@ class PackageReader:
             raise Rejected("study in future")
         self.review = plan.review()
         self.allow_model = allow_model
-        self._index: dict[str, tuple[Package, Report, str, dict]] = {}
-        self.reports: dict[str, Report] = {}
+        index: dict[str, tuple[Package, ReportHeader, PriceFile | None, str, str]] = {}
+        headers: dict[str, ReportHeader] = {}
         for package in plan.packages:
             data = _read(Path(package.path), 32_000_000, package.sha256)
             report = Report.model_validate_json(encode(decode(data.decode())))
             report.check(plan)
-            if report.document in self.reports:
+            if report.document in headers:
                 raise Rejected("ambiguous document")
-            self.reports[report.document] = report
+            header = ReportHeader.model_validate(
+                report.model_dump(by_alias=True, include=set(ReportHeader.model_fields))
+            )
+            headers[report.document] = header.model_copy()
+            price, metrics = None, ()
+            if report.market is not None:
+                market = report.market.copy()
+                metrics = market.pop("metrics", None)
+                if type(metrics) is not list:
+                    raise Rejected("missing price metrics")
+                price = PriceFile.model_validate_json(encode(market))
             for kind, rows in (
                 ("passage", report.passages),
                 ("fact", report.facts),
-                ("market", report.market["metrics"] if report.market else ()),
+                ("market", metrics),
             ):
                 for row in rows:
                     ref = f"{report.document}.{row['name']}" if kind == "market" else row["ref"]
-                    if ref in self._index:
+                    if ref in index:
                         raise Rejected("ambiguous source")
-                    self._index[ref] = (package, report, kind, row)
+                    # Never expose or retain mutable payloads from the verified file.
+                    index[ref] = (package, header, price, kind, encode(row))
+        self.reports = MappingProxyType(headers)
+        self._index = MappingProxyType(index)
 
     def scope(self) -> Scope:
         return Scope(self, self.review.research, self.review.purpose, self.review.as_of)
@@ -369,11 +475,11 @@ class PackageReader:
             raise PermissionError("study access denied")
         if ref not in self._index:
             raise Rejected("missing requested ref")
-        package, report, kind, row = self._index[ref]
+        package, report, price, kind, row = self._index[ref]
         _read(self.path, 64_000, self.digest)
         _read(Path(package.path), 32_000_000, package.sha256)
         if kind == "market":
-            return _market(report, row)
+            return _market(report, price, row)
         return _document(report, row, passage=kind == "passage")
 
     def selected(self) -> tuple[Source, ...]:

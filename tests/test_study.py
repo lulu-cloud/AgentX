@@ -475,3 +475,134 @@ def test_legacy_records_and_limits_keep_their_original_digest_shape():
         "tokens",
         "timeout_s",
     }
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda d: d.update(retrospective_only=1),
+        lambda d: d["market"].update(retrospective_only=1),
+        lambda d: d["market"].update(simulated=0),
+        lambda d: d["market"].update(fetched_at=None),
+        lambda d: d["market"].update(fetched_at="2026-03-23T06:00:00+08:00"),
+        lambda d: d["market"].update(fetched_at="2026-03-24T06:00:00+08:00"),
+        lambda d: d["facts"][0].update(unit="%"),
+        lambda d: d["facts"][0].update(
+            locator="11.pdf#page=4&row=0&column=0",
+            lineage=["11.pdf#page=4&row=0&column=0"],
+        ),
+        lambda d: d["facts"][0]["lineage"].append("11.pdf#page=4&row=3&column=2"),
+        lambda d: d["market"]["metrics"][0].update(unit="share"),
+        lambda d: d["market"]["metrics"][0].update(value="-5"),
+        lambda d: d["market"]["metrics"][0].update(value="123.41"),
+        lambda d: d["market"]["metrics"][0]["inputs"][0].update(close="123.41"),
+        lambda d: d["market"]["metrics"][0]["inputs"][0].update(value="123.41"),
+        lambda d: d["market"]["metrics"][0]["inputs"][0].update(json_pointer="/bars/00"),
+    ],
+)
+def test_incoherent_finance_or_price_rejected_even_with_matching_external_digest(
+    tmp_path, change
+):
+    data = report(raw=True)
+    change(data)
+    with pytest.raises((Rejected, ValidationError)):
+        preview(PackageReader(write_plan(tmp_path, data), allow_model=False))
+
+
+@pytest.mark.parametrize("name", ["PRE_MA5", "PRE_RETURN5", "PRE_AMOUNT", "PRE_UNKNOWN"])
+def test_wrong_input_count_or_unknown_metric(tmp_path, name):
+    data = report(raw=True)
+    metric = data["market"]["metrics"][0]
+    metric.update(name=name, unit="ratio" if name == "PRE_RETURN5" else "CNY")
+    path = write_plan(tmp_path, data)
+    plan = load(path)
+    plan["incoming"][-1]["ref"] = f"11.{name}"
+    path.write_text(encode(plan))
+    with pytest.raises(Rejected, match="unsupported metric"):
+        preview(PackageReader(path, allow_model=False))
+
+
+def test_derived_fact_must_point_to_the_exact_number_of_distinct_cells(tmp_path):
+    data = report()
+    fact = data["facts"][0]
+    fact.update(metric="revenue_yoy", ref=fact["ref"] + "_yoy", unit="%")
+    for extra in ([], [fact["locator"]]):
+        fact["lineage"] = [fact["locator"], *extra]
+        with pytest.raises(Rejected, match="financial fact"):
+            preview(PackageReader(write_plan(tmp_path, data), allow_model=False))
+    fact["lineage"] = [fact["locator"], "11.pdf#page=4&row=2&column=4"]
+    assert (
+        PackageReader(write_plan(tmp_path, data), allow_model=False).selected()[1].fact.unit
+        == "%"
+    )
+
+
+@pytest.mark.parametrize("fault", ["provider", "field", "position", "hash", None])
+def test_window_uses_distinct_close_observations_from_one_provider(tmp_path, fault):
+    data = report()
+    metric = data["market"]["metrics"][0]
+    first = metric["inputs"][0]
+    rows = [
+        dict(
+            first,
+            line=i,
+            end_line=i,
+            day=f"2026-03-{day}",
+            row_sha256=sha256(str(i).encode()).hexdigest(),
+        )
+        for i, day in enumerate((18, 19, 20, 23, 24), 1)
+    ]
+    metric.update(name="PRE_MA5", inputs=rows, start=rows[0]["day"])
+    if fault == "provider":
+        rows[-1]["provider"] = "tencent_close_snapshot"
+    elif fault == "field":
+        rows[0]["value"] = "132"
+    elif fault == "position":
+        rows[-1].update(line=1, end_line=1)
+    elif fault == "hash":
+        rows[-1]["row_sha256"] = rows[0]["row_sha256"]
+    path = write_plan(tmp_path, data)
+    plan = load(path)
+    plan["incoming"][-1]["ref"] = "11.PRE_MA5"
+    path.write_text(encode(plan))
+    reader = PackageReader(path, allow_model=False)
+    if fault is None:
+        assert len(reader.selected()[-1].fact.lineage) == 5
+    else:
+        with pytest.raises(Rejected):
+            preview(reader)
+
+
+@pytest.mark.asyncio
+async def test_tampering_with_public_view_cannot_change_stored_evidence_or_future_readback(
+    tmp_path,
+):
+    source = report(raw=True)
+    plan = write_plan(tmp_path, source)
+    reader = PackageReader(plan, allow_model=True)
+    before = reader.selected()
+    # Frozen report headers have no mutable raw dictionaries. The private index
+    # stores immutable canonical row strings, never aliases to the parsed JSON.
+    for key in ("passages", "facts", "market"):
+        assert not hasattr(reader.reports["11"], key)
+    with pytest.raises(TypeError):
+        reader.reports["11"] = source
+    with pytest.raises(ValidationError):
+        reader.reports["11"].company = "其他"
+    with pytest.raises(TypeError):
+        reader._index[before[0].ref] = source
+    detached = before[0].model_dump()
+    detached["passage"] = "未在原文的合成内容。"
+    source["facts"][0]["value"] = "200000.00"
+    assert reader.selected() == before
+    async with memory_journal() as db:
+        result = await execute(
+            reader, db, tmp_path / "private", executable=mock_cli(tmp_path), model="gpt-test"
+        )
+        assert result["entries"] == 3
+        reopened = PackageReader(plan, allow_model=False)
+        history = await db.history(reopened.scope())
+        assert [history.entries[s.ref].source.pin() for s in before] == [
+            s.pin() for s in before
+        ]
+        assert history.entries[before[1].ref].source.fact.value == "142.20"

@@ -191,13 +191,10 @@ async def test_nonzero_jsonl_errors_classified_without_saving_either_pipe(tmp_pa
     assert "DO_NOT_RETAIN" not in diagnostic
 
 
-def test_diagnostic_only_warning_and_commentary_never_become_an_answer():
+def test_commentary_never_becomes_an_answer():
     events = event_stream({"input_tokens": 985, "output_tokens": 77})
     events.insert(
-        0, {"type": "warning", "message": "multi_agent is deprecated. unused free text"}
-    )
-    events.insert(
-        4,
+        3,
         {
             "type": "item.completed",
             "item": {
@@ -207,11 +204,10 @@ def test_diagnostic_only_warning_and_commentary_never_become_an_answer():
             },
         },
     )
-    events[5]["item"]["phase"] = "final_answer"
+    events[4]["item"]["phase"] = "final_answer"
     diagnostic = {}
     reply = _parse(lines(events), diagnostic)
     assert diagnostic["events"] == [
-        "warning",
         "thread.started",
         "turn.started",
         "item.completed/reasoning",
@@ -244,75 +240,52 @@ def _notice_event(message):
     return dict(type="item.completed", item=dict(type="error", id="item_a", message=message))
 
 
-def test_known_pre_turn_diagnostics_do_not_replace_valid_final_message():
-    diagnostic = {}
-    events = event_stream({"input_tokens": 89, "output_tokens": 20})
-    events[1:1] = [
-        _notice_event("features.multi_agent is deprecated. Use --subagents instead."),
-        _notice_event(
-            "Under-development features enabled: skip_host_skill_discovery. "
-            "See /private/example/config.toml"
-        ),
-    ]
-    result = _parse(lines(events), diagnostic)
-    assert result.output_tokens == 20 and result.status == "completed"
-    assert [n["category"] for n in diagnostic["notices"]] == [
-        "deprecated",
-        "under_development",
-    ]
-    assert "private" not in encode(diagnostic)
-
-
 @pytest.mark.parametrize(
-    ("index", "message"),
+    "message",
     [
-        (0, "multi_agent is deprecated"),
-        (2, "multi_agent is deprecated"),
-        (1, "multi_agent is deprecated and permission denied"),
-        (1, "multi_agent is deprecated and cannot authenticate"),
-        (1, "authentication failed"),
-        (1, "new_unknown_feature is deprecated"),
-        (1, "Under-development features enabled: shell_tool"),
-        (1, "action failed in config processing"),
+        "shell_tool is deprecated. shell_tool is now enabled by default.",
+        "Under-development features enabled: skip_host_skill_discovery, other_feature.",
+        "Under-development features enabled: skip_host_skill_discovery.",
+        "multi_agent is deprecated",
+        "authentication failed",
     ],
 )
-def test_diagnostics_fail_closed_outside_narrow_startup_conditions(index, message):
-    diagnostic = {}
+@pytest.mark.parametrize("shape", ["warning", "before_turn", "during_turn"])
+def test_no_notice_or_error_text_can_authorize_a_turn(message, shape):
     events = event_stream({"input_tokens": 89, "output_tokens": 20})
-    events.insert(index, _notice_event(message))
+    item = _notice_event(message)
+    item["item"]["severity"] = "warning"
+    if shape == "warning":
+        events.insert(0, dict(type="warning", message=message))
+    else:
+        events.insert(1 if shape == "before_turn" else 2, item)
+    diagnostic = {}
     with pytest.raises(ModelError):
         _parse(lines(events), diagnostic)
     assert diagnostic["usage"]["input_tokens"] == 89
     assert message not in encode(diagnostic)
 
 
-def test_classify_both_startup_messages_even_when_first_is_rejected():
-    diagnostic = {}
-    events = event_stream(None)
-    first = _notice_event("unrecognized secret text")
-    first.update(time=123)
-    second = _notice_event("multi_agent is deprecated")
-    second["item"].update(status="example")
-    events[1:1] = [first, second]
-    with pytest.raises(ModelError):
-        _parse(lines(events), diagnostic)
-    a, b = diagnostic["notices"]
-    assert a["extra_top"] == ["time"] and b["extra_item"] == ["status"]
-    assert (a["category"], b["category"]) == ("unknown", "deprecated")
-    assert not a["recognized"] and not b["recognized"]
-    assert "secret" not in encode(diagnostic)
-
-
-@pytest.mark.parametrize("level", ["warning", "error", "unknown", None])
-def test_explicit_severity_must_be_warning_for_startup_message(level):
-    events = event_stream(None)
-    item = _notice_event("Under-development features enabled: skip_host_skill_discovery.")
-    item["item"]["severity"] = level
-    events.insert(1, item)
-    diagnostic = {}
-    if level == "warning":
-        assert _parse(lines(events), diagnostic).status == "completed"
-    else:
-        with pytest.raises(ModelError):
-            _parse(lines(events), diagnostic)
-    assert diagnostic["notices"][0]["recognized"] == (level == "warning")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "update",
+    [
+        dict(status="failed"),
+        dict(status="incomplete"),
+        dict(status=True),
+        dict(error={"message": "hidden"}),
+        dict(incomplete_details={}),
+        dict(status="completed", error="ignored?"),
+        dict(item={"type": "command_execution"}),
+    ],
+)
+async def test_contradictory_completion_is_metered_but_rejected(tmp_path, update):
+    events = event_stream({"input_tokens": 108, "output_tokens": 42})
+    events[-1].update(update)
+    cli = provider(tmp_path, "sys.stdout.buffer.write(" + repr(lines(events)) + ")")
+    result = await cli.generate(REQUEST)
+    assert result.status == "response" and result.text == ""
+    assert (result.input_tokens, result.output_tokens) == (108, 42)
+    assert not (cli.directory / "001/response.json").exists()
+    diagnostic = (cli.directory / "001/status.json").read_text()
+    assert "contradictory_event" in diagnostic and "hidden" not in diagnostic

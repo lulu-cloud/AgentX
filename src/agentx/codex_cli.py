@@ -8,7 +8,6 @@ import tempfile
 import time
 from contextlib import suppress
 from datetime import UTC, datetime
-from hashlib import sha256
 from pathlib import Path
 
 from agentx._archive import claim, preserve, private_dir
@@ -234,82 +233,6 @@ def _events(out: bytes, diagnostic: dict) -> list[dict]:
     return events
 
 
-def _notices(events: list[dict], diagnostic: dict) -> set[int]:
-    accepted = set()
-    for number, event in enumerate(events):
-        kind = event.get("type")
-        if kind == "turn.started":
-            break
-        if kind == "warning":
-            item = event
-        elif (
-            kind == "item.completed"
-            and isinstance(event.get("item"), dict)
-            and event["item"].get("type") == "error"
-        ):
-            item = event["item"]
-        else:
-            continue
-        top_extra = set(event) - (
-            {"type", "item"} if kind != "warning" else {"type", "message"}
-        )
-        item_extra = set(item) - {"type", "id", "message", "severity"}
-        notice = {
-            "index": number,
-            "category": "unknown",
-            "severity": _label(item["severity"]) if "severity" in item else None,
-            "extra_top": sorted(_label(k) for k in top_extra),
-            "extra_item": sorted(_label(k) for k in item_extra),
-        }
-        diagnostic.setdefault("notices", []).append(notice)
-        notice["recognized"] = (
-            _notice(item, notice)
-            and ("severity" not in item or item["severity"] == "warning")
-            and not top_extra
-            and not item_extra
-        )
-        if notice["recognized"]:
-            accepted.add(number)
-    return accepted
-
-
-def _notice(item: dict, notice: dict) -> bool:
-    """The CLI represents some *pre-turn* startup warnings as completed error items."""
-    text = item.get("message")
-    if type(text) is not str:
-        return False
-    lower = text.lower()
-    keys = [
-        key
-        for key in (*_DISABLED, "skip_host_skill_discovery", "--config", "--subagents")
-        if re.search(r"(?<![a-z0-9_])" + re.escape(key) + r"(?![a-z0-9_])", lower)
-    ]
-    notice.update(
-        {
-            "keys": keys,
-            "bytes": len(text.encode()),
-            "digest": sha256(text.encode()).hexdigest()[:16],
-        }
-    )
-    if re.search(
-        r"\b(?:fail\w*|err(?:or)?s?|denied|permissions?|forbidden|refused|unauthori[sz]ed|"
-        r"auth\w*|credentials?|login|accounts?|sandbox|access|approval|cannot|unable|"
-        r"invalid|unsupported|timeout|unavailable|blocked|ignored|ignoring|executed)\b",
-        lower,
-    ):
-        notice["category"] = "unsafe_or_failed"
-        return False
-    if re.search(
-        r"\b(?:is|are|has been) deprecated\b|\bdeprecated (?:feature|flag|option)", lower
-    ):
-        notice["category"] = "deprecated"
-        return bool(keys)
-    if re.search(r"under[- ]development features? enabled", lower):
-        notice["category"] = "under_development"
-        return keys == ["skip_host_skill_discovery"]
-    return False
-
-
 def _parse(out: bytes, diagnostic: dict) -> Reply:
     """Accept one completed text turn. Never store arbitrary JSONL, reasoning or stderr."""
     state = "initial"
@@ -317,13 +240,27 @@ def _parse(out: bytes, diagnostic: dict) -> Reply:
     events = _events(out, diagnostic)
     model = diagnostic["reported_model"]
     usage = diagnostic["usage"] or {}
-    notices = _notices(events, diagnostic)
-    for number, event in enumerate(events):
+    # Reject all startup notices, even when their text resembles a known warning.
+    # _events has already collected the whole bounded event sequence and valid usage.
+    for event in events:
         kind = event.get("type")
-        if number in notices and (
-            state == "thread" or (state == "initial" and kind == "warning")
+        if kind in ("error", "turn.failed"):
+            diagnostic["failure"] = _error_category(encode(event).encode())
+            raise ModelError("transport")
+        if (
+            event.get("error") is not None
+            or event.get("incomplete_details") is not None
+            or (
+                kind in ("turn.completed", "item.completed")
+                and event.get("status", "completed") != "completed"
+            )
+            or (
+                kind not in ("item.started", "item.updated", "item.completed")
+                and "item" in event
+            )
         ):
-            continue
+            diagnostic["failure"] = "contradictory_event"
+            raise ModelError("response")
         if kind == "thread.started" and state == "initial":
             state = "thread"
         elif kind == "turn.started" and state == "thread":
@@ -336,6 +273,13 @@ def _parse(out: bytes, diagnostic: dict) -> Reply:
             ):
                 diagnostic["failure"] = "unexpected_action"
                 raise ModelError("denied")
+            if (
+                item.get("error") is not None
+                or item.get("incomplete_details") is not None
+                or (kind == "item.completed" and item.get("status", "completed") != "completed")
+            ):
+                diagnostic["failure"] = "contradictory_item"
+                raise ModelError("response")
             if kind == "item.completed" and item["type"] == "agent_message":
                 if item.get("phase") == "commentary":
                     continue
@@ -349,9 +293,6 @@ def _parse(out: bytes, diagnostic: dict) -> Reply:
                 answer = item["text"]
         elif kind == "turn.completed" and state == "turn":
             state = "done"
-        elif kind in ("error", "turn.failed"):
-            diagnostic["failure"] = _error_category(encode(event).encode())
-            raise ModelError("transport")
         else:
             diagnostic["failure"] = "unexpected_event"
             raise ModelError("response")
@@ -494,7 +435,7 @@ class CodexCLI:
             argv = _arguments(self.executable, self.model, schema_file)
             out, err = await _invoke(argv, cwd, stdin.encode(), diagnostic)
         if diagnostic["exit_code"] != 0:
-            _notices(_events(out, diagnostic), diagnostic)
+            _events(out, diagnostic)
             diagnostic["failure"] = _error_category(err, out)
             raise ModelError("transport")
         reply = _parse(out, diagnostic)
