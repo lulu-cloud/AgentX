@@ -415,3 +415,84 @@ async def test_structured_response_without_page_preserves_version_and_dependenci
         inputs._sources["inventory"] = observation.model_copy(update={"snapshot": "b" * 64})
         with pytest.raises(Rejected, match="changed"):
             await history(svc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["extract", "assess"])
+@pytest.mark.parametrize("v2", [False, True])
+async def test_same_year_is_qualitative_only_for_reading_responses(stage, v2):
+    question = "收入和回款能否按同一年度比较？"
+    description = "需要核对同一年度内是否在同一月份、同一日期到账。"
+    script = Script()
+
+    def edit(answer):
+        item = answer["items"][0]
+        if ("claim" in item) == (stage == "extract"):
+            item["question"] = question
+            if stage == "extract":
+                item["claim"]["interpretation"] = description
+            else:
+                item["limitation"] = description
+
+    script.edit = edit
+    request = local("orders") if v2 else review("orders", hypotheses=HYPOTHESES)
+    async with study(
+        reader(source("orders")), FakeModel(script), Limits(max_attempts=1)
+    ) as svc:
+        if not v2:
+            with pytest.raises(ModelError, match="rejected"):
+                await svc.register(request)
+            assert not (await history(svc)).batches
+            return
+        batch = await svc.register(request)
+        assert (await history(svc)).at(1) == batch
+        if stage == "extract":
+            assert batch.entries[0].question == question
+            assert batch.entries[0].interpretation == description
+        else:
+            judgment = batch.assessments[0].judgment
+            assert judgment.question == question
+            assert judgment.limitation == description
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "question",
+    [
+        "能否在一年内收回货款？",
+        "能否比较近一年度的回款？",
+        "合同一年度内到期吗？",
+        "同一年度的价格能否与前三年比较？",
+        "同一年度的异常发生在近一年度吗？",
+        "同一月份中的次月一日到期吗？",
+        "同一日期后的回款能否在一年内到账？",
+        "同一年度内是否增长三成？",
+        "同一年度内是否经过三个月？",
+        "同一年度的回款分两笔吗？",
+        "同一年度的金额是否为八万元？",
+        "同一年度六月是否回款？",
+        "同一年度是否回款３笔？",
+        "同一年度的回款增长15%吗？",
+        "同一年度的回复见https://example.invalid/record",
+    ],
+)
+async def test_same_year_does_not_exempt_numbers_dates_or_links(question):
+    script = Script()
+
+    def edit(answer):
+        if "rows" in answer:
+            answer["items"][0]["question"] = question
+
+    script.edit = edit
+    async with study(
+        reader(source("orders")), FakeModel(script), Limits(max_attempts=1)
+    ) as svc:
+        with pytest.raises(ModelError, match="rejected"):
+            await svc.register(local("orders"))
+        assert not (await history(svc)).batches
+        assert [a.outcome for a in await attempted(svc)] == ["accepted", "rejected"]
+        # A later acceptable wording cannot replace the rejected call at its old key.
+        script.edit = lambda _: None
+        with pytest.raises(Conflict, match="prior request"):
+            await svc.register(local("orders"))
+        assert len(script.data) == 2

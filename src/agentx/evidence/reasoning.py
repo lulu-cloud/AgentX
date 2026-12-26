@@ -43,7 +43,25 @@ def _prose(*fields: str) -> bool:
     )
 
 
+def _reading_prose(*fields: str) -> bool:
+    # In 同一年度, 同一 compares identities. Limit this reading to named
+    # calendar units, not durations or 合同一年度. Only change the validation
+    # view. Preserve the model's exact text and check the rest of every field.
+    for text in fields:
+        view = re.sub(r"(?<!合)同一(?=年度|月份|日期)", "同", text)
+        if not _prose(view):
+            return False
+        # Do not newly admit a mixed comparison with a counted interval.
+        if view != text and re.search(
+            r"[零〇一二两三四五六七八九十百千万亿](?:个(?:年度?|月|季度|交易日|工作日)|季|周|天|次|笔)",
+            view,
+        ):
+            return False
+    return True
+
+
 def _extract_problem(result: Extraction, offered: dict[str, Source]) -> str | None:
+    prose = _reading_prose if isinstance(result, ReadingExtraction) else _prose
     if (
         len(result.items) != len(offered)
         or {item.ref for item in result.items} != offered.keys()
@@ -56,7 +74,7 @@ def _extract_problem(result: Extraction, offered: dict[str, Source]) -> str | No
             return "不完整的片段必须返回 insufficient，请提出补充上下文的问题。"
         if (item.status == "candidate") != (claim is not None):
             return "只有 candidate 能且必须带有 claim。"
-        if not _prose(item.question):
+        if not prose(item.question):
             return "请给出简短的定性问题，不含数字和链接。"
         if claim:
             if claim.kind == "observation" and src.effective_on > src.available_at.date():
@@ -67,7 +85,7 @@ def _extract_problem(result: Extraction, offered: dict[str, Source]) -> str | No
                 src.period,
             ):
                 return "逐字复制本条 text、subject 和 period，保留限定语、单位和标点。"
-            if not _prose(claim.interpretation, claim.limitation):
+            if not prose(claim.interpretation, claim.limitation):
                 return "解释和局限只写定性文字，不含数字和链接。"
     return None
 
@@ -75,6 +93,7 @@ def _extract_problem(result: Extraction, offered: dict[str, Source]) -> str | No
 def _assess_problem(
     result: Evaluation, refs: tuple[str, ...], review: Review, extra: tuple[str, ...] = ()
 ) -> str | None:
+    prose = _reading_prose if isinstance(result, ReadingEvaluation) else _prose
     pairs = {(ref, h.id) for ref in refs for h in review.hypotheses}
     if (
         len(result.items) != len(pairs)
@@ -91,7 +110,7 @@ def _assess_problem(
             directional and item.relevance in {"none", "unknown"}
         ):
             return "无法判断或中性时强度为 none，支持或反对须有明确相关性与强度。"
-        if not _prose(item.rationale, item.limitation, item.alternative, item.question):
+        if not prose(item.rationale, item.limitation, item.alternative, item.question):
             return "理由、局限、其他解释和问题仅限简短定性文字，不含数字和链接。"
     return None
 
