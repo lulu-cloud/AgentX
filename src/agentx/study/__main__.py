@@ -32,11 +32,11 @@ def arguments() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _settings() -> DatabaseSettings:
+def _settings(*, reading: bool = False) -> DatabaseSettings:
     db = DatabaseSettings.from_env("app")
     if (
         db.host != "127.0.0.1"
-        or db.database != "agentx_round04"
+        or db.database != ("agentx_round05" if reading else "agentx_round04")
         or db.username.casefold() == "root"
     ):
         raise PermissionError("isolated local study database required")
@@ -48,7 +48,10 @@ async def run(args: argparse.Namespace) -> dict:
     summary = preview(reader)
     if args.mode == "preview":
         return summary
-    async with open_database(_settings()) as sessions:
+    reading = reader.plan.reading is not None
+    if args.mode == "run" and not reading:
+        raise PermissionError("new study runs require bounded reading")
+    async with open_database(_settings(reading=reading)) as sessions:
         options = (
             dict(executable=args.codex, model=args.model, max_calls=args.max_calls)
             if args.mode == "run"

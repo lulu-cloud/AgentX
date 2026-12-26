@@ -343,6 +343,7 @@ class CodexCLI:
     """Account and binary are selected by the operator, never by the study plan."""
 
     name = "codex-cli-v1"
+    slot_limit = 12  # All new invocations share a single operator-controlled archive.
 
     def __init__(
         self,
@@ -369,7 +370,7 @@ class CodexCLI:
 
     async def generate(self, request: Request) -> Reply:
         # The session has durably recorded its intent and checked scope and budget.
-        slot = claim(self.directory, 30)
+        slot = claim(self.directory, self.slot_limit)
         self.slots.append(int(slot.name))
         started = time.monotonic_ns()
         diagnostic = dict(

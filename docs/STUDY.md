@@ -2,6 +2,8 @@
 
 假设研究员想核对“公司收入增长能否持续”和“需求与价格表现是否同向”。把一段经营讨论、一项收入观测和披露前收盘价交给程序。第一轮模型只读经营讨论，返回整段原句、材料类型和待核实问题。第二轮模型才看到通过校验的段落、两项结构化观测和两个假设。三条材料都入选时有六个关系。价格只能用于考察同期表现，程序不会把股价变化写成经营变化的证明。
 
+下文保留第四轮教学示例和 v1 档案解释。第五轮新增[有界阅读与表格核验](READING.md)。当前命令接受 v1、v2 的 `preview` 和 `show`，仅接受带 `reading` 的计划进行新 `run`。旧计划回查使用原始库 `agentx_round04`，新计划读写隔离实验库 `agentx_round05`。回查时把导出定向到新的私有目录，保留第四轮原档。
+
 ## 先用合成样本复现
 
 在 AgentX 根目录，用 Python 3.12 和 uv 0.11.32。首次同步需要取得锁定依赖。之后的示例不需要 DataX、Codex、账户、外部数据库或网络。
@@ -60,7 +62,8 @@ uv run --locked --offline pytest -q tests/test_study.py::test_selected_sources_s
     {"ref": "d11.aaaaaaaaaaaaaaaa.f.revenue", "reason": "核对合并营业收入"},
     {"ref": "11.PRE_CLOSE", "reason": "查看披露前基准价"}
   ],
-  "recall": []
+  "recall": [],
+  "reading": {"passages": [], "history": [], "radius": 1, "byte_limit": 9000}
 }
 ```
 
@@ -87,9 +90,11 @@ uv run --locked --offline python -m agentx.study show --plan "$PLAN" --root "$AR
   --confirm-local-mysql
 ```
 
-`--offline` 仅控制 uv 的依赖获取。模型调用仍会连接服务。`PLAN`、`ARCHIVE`、`CODEX_BINARY` 均为绝对路径。`MODEL` 为当前订阅明确支持的模型名。操作人须先确认已获授权的现有 ChatGPT 登录和受信 CLI。代码不检查或读取认证文件，不建立登录，不变更用户设置，不接收 API 密钥，不自动换模型。真实运行与查看需要预先隔离的 MySQL，按迁移 0002 单独配置应用账号和表级 SELECT、INSERT。安全注入 `AGENTX_DB_HOST=127.0.0.1`、`AGENTX_DB_PORT`、`AGENTX_DB_NAME=agentx_round04`、`AGENTX_APP_USER` 和 `AGENTX_APP_PASSWORD`。不要将密码写在示例、参数、命令历史或日志里。端口回环检查不能证明没有远程转发，启动前由操作人核查真实端点和权限。
+`--offline` 仅控制 uv 的依赖获取。模型调用仍会连接服务。`PLAN`、`ARCHIVE`、`CODEX_BINARY` 均为绝对路径。`MODEL` 为当前订阅明确支持的模型名。操作人须先确认已获授权的现有 ChatGPT 登录和受信 CLI。代码不检查或读取认证文件，不建立登录，不变更用户设置，不接收 API 密钥，不自动换模型。真实运行与查看需要预先隔离的 MySQL，按迁移 0002 单独配置应用账号和表级 SELECT、INSERT。安全注入 `AGENTX_DB_HOST=127.0.0.1`、`AGENTX_DB_PORT`、`AGENTX_DB_NAME=agentx_round05`（仅回查旧计划时选原始库）、`AGENTX_APP_USER` 和 `AGENTX_APP_PASSWORD`。不要将密码写在示例、参数、命令历史或日志里。端口回环检查不能证明没有远程转发，启动前由操作人核查真实端点和权限。
 
 ## 检查一次调用
+
+下列前两步说明第四轮 v1 的处理，v2 的辅助阅读和配对字段见[新版流程](READING.md)。调用计量与确认路径共用。
 
 ```mermaid
 flowchart TD
@@ -108,7 +113,7 @@ flowchart TD
 2. [assess.v1](../src/agentx/evidence/prompts.py) 按证据和假设的笛卡尔积检查完整性。解释、局限和替代原因只能给出定性文字，冲突必须指向本批其他材料。复评时只传被选择的旧材料和先前判断摘要。程序不验证商业含义和因果推理。原始回答与最终判断都要人工复核。
 3. [Session.complete](../src/agentx/llm.py) 先校验范围，再写调用意图，再次检查权限后调用 [CodexCLI.generate](../src/agentx/codex_cli.py)。`--max-calls 2` 每步一次，设为 3 时整批最多多一次格式或内容纠错。超时、进程异常、工具事件和缺少用量的错误答案不自动重发。每次上限 180 秒。输入预算 32000 字节，额外预留 32000 tokens 容纳 CLI 上下文，每次输出预算 14000 tokens，单批 240000 tokens。CLI 无本实验可用的服务端输出限额参数，收到用量后才检查超支。这些预留不代表计费。CLI 内部重连或服务内部处理次数无法据此识别。
 4. `evidence_calls` 先留意图再记结果，失败也不删除。`evidence_batches`、`evidence_entries`、`evidence_assessments` 在短事务中一同提交。模型运行期间不持有事务。同一研究号和运行号的相同请求重读已有记录，不重复调用。看到孤立意图或提交状态不明时，先用原计划 `show` 并核对数据库、调用目录和失败回执。不能把未拿到结果当成未发出请求。
-5. `$ARCHIVE/calls/001` 至 `030` 由原子建目录占位。失败、取消和崩溃均不归还。所有操作人必须使用同一根目录，不得换目录或删除占位重置计数。`request.json` 包含原始标准输入、任务指令、JSON Schema 和选定数据。`response.json` 保留成功解包的最终回答原文，包括业务校验拒绝的文本。`status.json` 记录受控状态和可用的用量。保留受控事件类型序列与终态，工具细节、推理中间过程、任意 stderr 和异常详情不入档。
+5. 本轮 `$ARCHIVE/calls/001` 至 `012` 由原子建目录占位。失败、取消和崩溃均不归还。所有操作人必须使用同一根目录，不得换目录或删除占位重置计数。`request.json` 包含原始标准输入、任务指令、JSON Schema 和选定数据。`response.json` 保留成功解包的最终回答原文，包括业务校验拒绝的文本。`status.json` 记录受控状态和可用的用量。保留受控事件类型序列与终态，工具细节、推理中间过程、任意 stderr 和异常详情不入档。
 6. `$ARCHIVE/runs/研究号/运行号/001` 及后续编号分别保留每次执行的计划、运行状态、受控 `log.jsonl`、含父子 ID 与诊断计数的 `trace.json`，运行模式另有 `limits.json`。核对成功才导出 `result.json` 和 `report.md`。`result.json` 里的 `batch.attempts` 按调用序号对应原运行的 `call_slots`，`assessed_evidence` 可逐条展开来源，`previous` 保存复评旧判断。`show` 和幂等重读的新档案不新增调用。对照原运行目录看输入输出。
 7. 通过 `report.md` 核对每个假设下的支持、反对、中性和未知判断。`requested_model` 与 `response_model` 分开。没有服务实际型号或可靠用量时，JSON 为 `null`，报告标 `unavailable`。缓存输入属于输入量的一部分，推理输出属于输出量的一部分，避免重复相加。现有订阅没有逐笔货币成本可供程序核算。
 

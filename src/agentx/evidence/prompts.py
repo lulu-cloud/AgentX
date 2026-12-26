@@ -101,3 +101,80 @@ neutral 和 unknown 的强度用 none。支持和反对要有非零强度与相�
 """,
     Evaluation,
 )
+
+
+class ReadingSelection(Selection):
+    also: tuple[str, ...]
+    lookup: str | None
+
+
+class ReadingExtraction(Frozen):
+    items: tuple[ReadingSelection, ...]
+
+
+class ReadingJudgment(Judgment):
+    also: tuple[str, ...]
+    uses_table: bool
+
+
+class RowMatch(Frozen):
+    ref: str
+    label: str
+    change: str
+
+
+class ReadingEvaluation(Frozen):
+    items: tuple[ReadingJudgment, ...]
+    rows: tuple[RowMatch, ...]
+
+
+_SCOPE = """只检查了指定片段，不具备整篇报告、公司全部披露或所有历史的覆盖。
+即使看不到某事，也不能声称公司或报告没有披露、事情未发生或证据不存在。
+缺信息时限定范围，用“本批未见…”或“给定材料不足以判断…”，避免无范围的否定。
+区分已经发生、可能风险、应对动作和已证实的效果，读完转折和相反材料再作答。
+相同事件的转述、原文及数字不独立计票。分清科目、主体、期间、流量和余额。
+"""
+
+
+READ_EXTRACT = Prompt(
+    "extract_evidence",
+    "extract.v2",
+    "reading-selection.v2",
+    _COMMON
+    + _SCOPE
+    + """针对 passages 的每个 ref 恰好提取一项。context 是辅助原文，不单独提取。
+按主题核对正反材料，未给出假设。候选用 candidate，逐字复制该条 subject、period 和完整
+text 到 claim 的相应字段和 quote。严禁把其他段落拼入原句。observational facts 用 observation，
+管理层陈述用 management，预测用 forecast，外部观点用 external_opinion。推导和综合解释用
+model_inference，不能当作直接披露。interpretation 和 limitation 中注明依据和局限。
+also 只列本项解释实际借助的其他 context.id，不使用时填 []。若需要进一步查看材料，
+lookup 可给一个短关键词、章节名或“上一段”“下一段”，否则 null。程序只能查给定范围。
+原句不完整、指代不明或 quality=insufficient 时选 insufficient。无关用 irrelevant。
+这两种状态下 claim=null。每项都给出下一步核实问题。
+""",
+    ReadingExtraction,
+)
+
+
+READ_ASSESS = Prompt(
+    "assess_evidence",
+    "assess.v2",
+    "reading-judgment.v2",
+    _COMMON
+    + _SCOPE
+    + """只对 evidence 中每条 id 与 hypotheses 中每条 id 的组合各判一次。previous 可推翻。
+quote 是给定原文或观测，interpretation 是待检验的模型意见。context 中含邻段、有限补读或
+历史原始证据，供判断时参考，不另生成评估。特别核对同期间的相关证据，不能混用不同期。
+对每项判断，在 also 中列出理由和局限实际借助的其他 evidence.id 或 context.id，不含自身，
+无则 []。conflicts 列有矛盾的其他 evidence.id 或 context.id，在理由中解释，不能重复或填自己。
+区别无关、中性和资料不足。选择 support 或 oppose 时要有明确相关性和强度，neutral 或
+unknown 时 strength 为 none。判断相关性、可信度、直接性，写明理由、局限、替代解释、
+待调查的问题。辅助引用不能取代判断对象或把局部材料扩为整体结论。
+若没有 table，rows 填 []，每项 uses_table 设为 false。若有 table，要结合表头、单位、两期值和
+原始行名，把 table.changes 中的差额（本期减上期）逐项配回 table.rows。
+在 rows 中为每行填写 ref、原文行名 label 和匹配的 change 字符串。不要把说明栏的数字
+直接套到相邻科目上。table 只可整组使用，实际使用时标 uses_table=true，表中片段不得写进
+also 或 conflicts。除 rows 的对应字段外，不要在解释中书写数值。
+""",
+    ReadingEvaluation,
+)

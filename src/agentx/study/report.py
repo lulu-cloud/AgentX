@@ -3,6 +3,7 @@
 import html
 import re
 
+from agentx.evidence.materials import Source
 from agentx.evidence.records import Assessment, Batch, Evidence
 from agentx.study.materials import PackageReader
 
@@ -23,6 +24,7 @@ def markdown(
     evidence: list[Evidence],
     previous: list[Assessment],
     info: dict,
+    auxiliary: list[Source] | None = None,
 ) -> str:
     plan = reader.plan
     lines = [
@@ -45,6 +47,35 @@ def markdown(
         ]
     for choice in plan.incoming + plan.recall:
         lines.append(f"- 选择 `{choice.ref}` 的原因是{_safe(choice.reason)}")
+    if record := batch.receipt.reading:
+        lines += [
+            "",
+            "## 本次辅助阅读",
+            "",
+            "下列原文或观测仅供查证，不单独投票。模型标注的联读依据仍需人工核对。",
+            "未在本批见到一项信息，不能推出报告未披露或事实不存在。",
+            "",
+        ]
+        for s in auxiliary or []:
+            lines.extend(
+                [
+                    f"- `{s.ref}`，{_safe(s.period)}，{_safe(s.section)}，"
+                    f"{_safe(s.locator)}，质量 {s.quality}。{_safe(s.excerpt)}"
+                ]
+            )
+        if record.rows:
+            lines += [
+                "",
+                "表格和说明栏片段只可整组核对。模型配对并经程序验算的本期减上期结果如下。",
+                "",
+            ]
+            for row in record.rows:
+                lines.append(f"- `{row.ref}` {_safe(row.label)}，差额 {row.change} 元。")
+        lines += ["", "### 选择和排除依据", ""]
+        for step in record.steps:
+            query = f"。补读词 {_safe(step.query)}" if step.query else ""
+            anchor = f"，围绕 `{step.anchor}`" if step.anchor else ""
+            lines.append(f"- `{step.ref}` {step.role} · {step.reason}{anchor}{query}")
     lines += ["", "## 参与评估的原文和结构化观测", ""]
     for entry in evidence:
         s = entry.source
@@ -57,6 +88,9 @@ def markdown(
             "> " + "\n> ".join(_safe(line) for line in s.excerpt.splitlines()),
             "",
         ]
+        if entry.basis:
+            lines.append("提取时联读 " + "、".join(f"`{r}`" for r in entry.basis))
+            lines.append("")
         if entry.interpretation:
             lines += [
                 f"提取模型认为{_safe(entry.interpretation)} "
@@ -98,6 +132,8 @@ def markdown(
                     f"  - 局限为{_safe(j.limitation)} 其他可能解释是{_safe(j.alternative)}",
                     f"  - 模型标注的冲突为{conflicts}。待调查的问题是{_safe(j.question)}",
                 ]
+                if item.basis:
+                    lines.append("  - 判断时联读 " + "、".join(f"`{r}`" for r in item.basis))
                 for old in previous:
                     if (old.judgment.hypothesis, old.judgment.evidence) == (
                         hypothesis.id,

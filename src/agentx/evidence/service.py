@@ -3,7 +3,8 @@
 from collections.abc import Iterable
 
 from agentx.evidence.materials import Reader, Rejected, Scope, Source
-from agentx.evidence.prompts import ASSESS, EXTRACT
+from agentx.evidence.prompts import ASSESS, EXTRACT, READ_ASSESS, READ_EXTRACT
+from agentx.evidence.reading import Reading
 from agentx.evidence.reasoning import assess, extract
 from agentx.evidence.records import (
     Batch,
@@ -126,8 +127,8 @@ class EvidenceService:
                 review.model_dump(mode="json"),
                 self.provider.name,
                 self.provider.model,
-                EXTRACT.identity,
-                ASSESS.identity,
+                (READ_EXTRACT if review.reading else EXTRACT).identity,
+                (READ_ASSESS if review.reading else ASSESS).identity,
                 self.limits.model_dump(),
             ]
         )
@@ -171,9 +172,24 @@ class EvidenceService:
                 )
             )
 
+            reading = (
+                Reading(
+                    review,
+                    scope,
+                    history,
+                    (*new.values(), *(e.source for e in prior)),
+                    _check_window,
+                )
+                if review.reading
+                else None
+            )
+
+        def all_pins():
+            return (*pins, *reading.pins) if reading else pins
+
         def authorize(*, share=False):
             try:
-                for pin in pins:
+                for pin in all_pins():
                     scope.verify(pin, share=share)
             except Rejected:
                 raise PermissionError("source no longer verifiable") from None
@@ -183,7 +199,9 @@ class EvidenceService:
 
         llm = Session(self.provider, self.obs, self.limits, record)
         text = tuple(s for s in new.values() if s.passage is not None)
-        extracted, gaps = await extract(review, text, llm, lambda: authorize(share=True))
+        extracted, gaps = await extract(
+            review, text, llm, lambda: authorize(share=True), reading
+        )
         for src in new.values():
             if src.fact:
                 extracted.append(
@@ -204,7 +222,7 @@ class EvidenceService:
         if not {link.evidence for link in review.links} <= accepted.union(review.recall):
             raise Rejected("unconfirmed evidence link")
         assessments = await assess(
-            review, relevant, history, llm, lambda: authorize(share=True)
+            review, relevant, history, llm, lambda: authorize(share=True), reading
         )
         authorize()
         batch = Batch(
@@ -212,7 +230,8 @@ class EvidenceService:
                 request=review,
                 request_digest=key,
                 revision=len(history.batches) + 1,
-                pins=pins,
+                pins=all_pins(),
+                reading=reading.log() if reading else None,
                 duplicates=aliases,
                 gaps=tuple(gaps),
                 assessed=tuple(e.source.ref for e in relevant) if assessments else (),

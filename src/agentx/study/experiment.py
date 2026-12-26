@@ -42,6 +42,18 @@ def preview(reader: PackageReader) -> dict:
         cutoff=str(reader.plan.cutoff),
         selection_digest=reader.review.reconstruction.selection_digest,
         max_pairs=2 * len(sources),
+        **(
+            {
+                "reading_limits": {
+                    "additional_grants": len(reader.plan.reading.grants),
+                    "selected_only_at_run": True,
+                    "history_limit": reader.plan.reading.history_limit,
+                    "byte_limit": reader.plan.reading.byte_limit,
+                }
+            }
+            if reader.plan.reading
+            else {}
+        ),
         selection=[
             dict(
                 ref=s.ref,
@@ -141,8 +153,12 @@ def _export(reader: PackageReader, batch: Batch, history: History, path: Path, i
         if a.judgment.evidence in batch.receipt.request.recall
     ]
     scope = reader.scope()
-    for pin in batch.receipt.pins:
-        scope.verify(pin)
+    items = {pin.ref: scope.verify(pin) for pin in batch.receipt.pins}
+    primary = set(reader.review.incoming + reader.review.recall)
+    actual = dict.fromkeys(
+        ref for attempt in batch.attempts for ref in attempt.context if ref not in primary
+    )
+    auxiliary = [items[ref] for ref in actual]
     preserve(
         path / "result.json",
         {
@@ -150,10 +166,15 @@ def _export(reader: PackageReader, batch: Batch, history: History, path: Path, i
             "batch": batch.model_dump(mode="json"),
             "assessed_evidence": [e.model_dump(mode="json") for e in evidence],
             "previous": [a.model_dump(mode="json") for a in previous],
+            **(
+                {"auxiliary": [s.model_dump(mode="json") for s in auxiliary]}
+                if batch.receipt.reading
+                else {}
+            ),
         },
     )
     with exclusive(path / "report.md") as stream:
-        stream.write(markdown(reader, batch, evidence, previous, info))
+        stream.write(markdown(reader, batch, evidence, previous, info, auxiliary))
 
 
 async def execute(
@@ -192,7 +213,13 @@ async def execute(
                     run=review.run,
                     invocation=int(path.name),
                 )
-                preserve(path / "limits.json", limits(max_calls).model_dump())
+                preserve(
+                    path / "limits.json",
+                    {
+                        **limits(max_calls).model_dump(),
+                        "root_slot_limit": provider.slot_limit,
+                    },
+                )
             async with obs:
                 with obs.span("study.run", research_id=review.research, run_id=review.run):
                     batch, history = await _record(reader, journal, obs, provider, max_calls)

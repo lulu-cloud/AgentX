@@ -205,11 +205,19 @@ else:
                      relevance="low", credibility="medium", strength="limited",
                      directness="indirect", rationale="应考虑行业周期", limitation="口径有限",
                      alternative="成本变化", conflicts=[], question="如何核对？"))
+if "context" in data:
+    for item in items:
+        item["also"] = [row["id"] for row in data["context"]]
+        if "passages" in data:
+            item["lookup"] = None
+        else:
+            item["uses_table"] = False
 print("UNTRUSTED_STDERR", file=sys.stderr)
 for event in [
     dict(type="thread.started", thread_id="example"), dict(type="turn.started"),
     dict(type="item.completed",item=dict(type="agent_message",
-         text=json.dumps(dict(items=items), ensure_ascii=False))),
+         text=json.dumps(dict(items=items, **({"rows": []} if "context" in data and
+              "evidence" in data else {})), ensure_ascii=False))),
     dict(type="turn.completed",usage=dict(input_tokens=25100,
          cached_input_tokens=13700,output_tokens=1300,reasoning_output_tokens=100))]:
     print(json.dumps(event))
@@ -429,6 +437,13 @@ def test_mysql_study_accepts_only_declared_local_database(monkeypatch):
     for key, value in values.items():
         monkeypatch.setenv(key, value)
     assert _settings().port == 41111
+    with pytest.raises(PermissionError):
+        _settings(reading=True)
+    monkeypatch.setenv("AGENTX_DB_NAME", "agentx_round05")
+    assert _settings(reading=True).port == 41111
+    with pytest.raises(PermissionError):
+        _settings()
+    monkeypatch.setenv("AGENTX_DB_NAME", values["AGENTX_DB_NAME"])
     for key, value in (
         ("AGENTX_DB_HOST", "remote.invalid"),
         ("AGENTX_DB_NAME", "other"),

@@ -5,7 +5,18 @@ import unicodedata
 from collections.abc import Callable
 
 from agentx.evidence.materials import Source
-from agentx.evidence.prompts import ASSESS, EXTRACT, Evaluation, Extraction
+from agentx.evidence.prompts import (
+    ASSESS,
+    EXTRACT,
+    READ_ASSESS,
+    READ_EXTRACT,
+    Evaluation,
+    Extraction,
+    Judgment,
+    ReadingEvaluation,
+    ReadingExtraction,
+)
+from agentx.evidence.reading import Reading
 from agentx.evidence.records import (
     Assessment,
     Evidence,
@@ -61,7 +72,9 @@ def _extract_problem(result: Extraction, offered: dict[str, Source]) -> str | No
     return None
 
 
-def _assess_problem(result: Evaluation, refs: tuple[str, ...], review: Review) -> str | None:
+def _assess_problem(
+    result: Evaluation, refs: tuple[str, ...], review: Review, extra: tuple[str, ...] = ()
+) -> str | None:
     pairs = {(ref, h.id) for ref in refs for h in review.hypotheses}
     if (
         len(result.items) != len(pairs)
@@ -69,9 +82,9 @@ def _assess_problem(result: Evaluation, refs: tuple[str, ...], review: Review) -
     ):
         return "全部材料与假设的每种组合必须且只能出现一次。"
     for item in result.items:
-        if not set(item.conflicts) <= set(refs) - {item.evidence} or len(item.conflicts) != len(
-            set(item.conflicts)
-        ):
+        if not set(item.conflicts) <= set((*refs, *extra)) - {item.evidence} or len(
+            item.conflicts
+        ) != len(set(item.conflicts)):
             return "冲突引用只能来自其他已提供的证据，不能重复。"
         directional = item.direction in {"support", "oppose"}
         if directional != (item.strength != "none") or (
@@ -80,6 +93,75 @@ def _assess_problem(result: Evaluation, refs: tuple[str, ...], review: Review) -
             return "无法判断或中性时强度为 none，支持或反对须有明确相关性与强度。"
         if not _prose(item.rationale, item.limitation, item.alternative, item.question):
             return "理由、局限、其他解释和问题仅限简短定性文字，不含数字和链接。"
+    return None
+
+
+_DENIAL = re.compile(
+    r"(?:未(?:能|曾|有)?|没有|从未|不曾|并无|无)(?:明确|具体|直接|实际|充分|详细|公开|进一步)*"
+    r"(?:披露|交代|说明|提[到及]|公布|透露|发生)"
+    r"|(?:公司|管理层|报告|年报|季报|全文)(?:也|并)?(?:未|没有)(?:提供|给出)"
+    r"|(?:不存在|完全没有|无任何)(?:相关)?(?:证据|信息|风险)"
+    r"|(?:not|never|no|n't)(?:been|any)?(?:disclos|mention|report)"
+)
+_LOCAL = re.compile(
+    r"(?:本批|片段|段落|摘录|引文|(?:本|该|本批|所给|给定|当前|当前提供的|已提供的|提供的|这些|上述)"
+    r"(?:材料|片段|段落|摘录|引文|上下文|证据|指标|观测))(?:中|内)?(?:也|并)?$"
+)
+_DISCLAIMER = re.compile(
+    r"(?:不能|不可|无法|不足以|不能够|不应)(?:仅)?(?:据此|由此)?"
+    r"(?:断言|认定|推断|说明|证明|得出|判断|推出|认为|确定)"
+    r"(?:该)?(?:公司|管理层|报告|全文|年报|季报|半年报)?(?:并)?$"
+)
+
+
+def _overreach(*fields: str) -> bool:
+    # Conservative tripwire for explicit denials, never a semantic proof.
+    # A local qualifier scopes one denial only. It cannot license another clause.
+    for field in fields:
+        text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", field)).casefold()
+        for match in _DENIAL.finditer(text):
+            prefix = text[: match.start()]
+            if not (_LOCAL.search(prefix) or _DISCLAIMER.search(prefix)):
+                return True
+    return False
+
+
+def _additional(items, allowed: set[str]) -> bool:
+    return len(items) == len(set(items)) and set(items) <= allowed
+
+
+def _reading_extract(result: ReadingExtraction, reading: Reading) -> str | None:
+    refs = {s["id"] for s in reading.context}
+    for item in result.items:
+        if not _additional(item.also, refs) or (not item.claim and item.also):
+            return "also 只能列入实际参考的不重复辅助段落，未采纳时填空列表。"
+        if item.lookup is not None and (
+            not 1 <= len(item.lookup.strip()) <= 24
+            or item.lookup.strip() != item.lookup
+            or not _prose(item.lookup)
+        ):
+            return "lookup 限一个不带数字的短关键词、章节或邻段请求，最多二十四字。"
+        if _overreach(
+            item.question,
+            *([item.claim.interpretation, item.claim.limitation] if item.claim else []),
+        ):
+            return "仅指出本批所给材料的局限，不推断整份报告或公司披露情况。"
+    return None
+
+
+def _reading_assess(
+    result: ReadingEvaluation, refs: tuple[str, ...], reading: Reading
+) -> str | None:
+    available = set(refs) | {s["id"] for s in reading.context}
+    if len(result.rows) != len(reading.matches) or set(result.rows) != set(reading.matches):
+        return "请逐项核对表格行名和本期减上期的差额。无表时 rows 为空列表。"
+    for j in result.items:
+        if not _additional(j.also, available - {j.evidence}) or (
+            j.uses_table and reading.table is None
+        ):
+            return "also 只能列其他有效依据。无表格不得标记使用表格。"
+        if _overreach(j.rationale, j.limitation, j.alternative, j.question):
+            return "只讨论本批已给材料，无法代替全报告检查。"
     return None
 
 
@@ -120,9 +202,13 @@ async def extract(
     sources: tuple[Source, ...],
     llm: Session,
     authorize: Callable[[], None],
+    reading: Reading | None = None,
 ) -> tuple[list[Evidence], list[Gap]]:
     evidence, gaps = [], []
-    for group in _segments(sources):
+    groups = list(_segments(sources))
+    if reading and len(groups) > 1:
+        raise ModelError("context")
+    for group in groups:
         # No current opinion, expected direction or history in the extractor input.
         data = {
             **_window(review),
@@ -144,9 +230,16 @@ async def extract(
             ],
         }
 
+        extra = ()
+        if reading:
+            data["context"] = list(reading.context)
+            extra = tuple(s["id"] for s in reading.context)
+
         def check(result: Extraction, offered=group):
             with llm.obs.span("evidence.validate") as status:
                 problem = _extract_problem(result, offered)
+                if not problem and reading:
+                    problem = _reading_extract(result, reading)
                 status.business_decision = (
                     "rejected"
                     if problem
@@ -158,8 +251,12 @@ async def extract(
                 return problem
 
         with llm.obs.span("evidence.extract"):
-            result = await llm.complete(EXTRACT, data, tuple(group), authorize, check)
+            result = await llm.complete(
+                READ_EXTRACT if reading else EXTRACT, data, (*group, *extra), authorize, check
+            )
         for item in result.items:
+            if reading and item.lookup:
+                reading.requests.append((item.ref, item.lookup))
             if item.claim is None:
                 gaps.append(Gap(ref=item.ref, reason=item.status, question=item.question))
             else:
@@ -171,6 +268,7 @@ async def extract(
                         interpretation=item.claim.interpretation,
                         limitation=item.claim.limitation,
                         question=item.question,
+                        basis=item.also if reading else (),
                     )
                 )
     return evidence, gaps
@@ -182,6 +280,7 @@ async def assess(
     history: History,
     llm: Session,
     authorize: Callable[[], None],
+    reading: Reading | None = None,
 ) -> tuple[Assessment, ...]:
     if not review.hypotheses or not relevant:
         return ()
@@ -204,8 +303,12 @@ async def assess(
                 **_timing(review, e.source),
                 quote=e.source.excerpt,
                 kind=e.kind,
-                interpretation=e.interpretation,
-                limitation=e.limitation,
+                interpretation=None
+                if e.basis and e.source.ref in review.recall
+                else e.interpretation,
+                limitation=None if e.basis and e.source.ref in review.recall else e.limitation,
+                **({"field": e.source.field.model_dump()} if e.source.field else {}),
+                **({"also": e.basis} if e.basis and e.source.ref not in review.recall else {}),
             )
             for e in relevant
         ],
@@ -223,20 +326,43 @@ async def assess(
         ],
     }
 
+    extra = ()
+    if reading:
+        reading.recall()
+        data["context"] = reading.context
+        extra = tuple(s["id"] for s in reading.context)
+        if reading.table:
+            data["table"] = reading.table
+
     def check(result: Evaluation):
         with llm.obs.span("evidence.validate") as status:
-            problem = _assess_problem(result, refs, review)
+            problem = _assess_problem(result, refs, review, extra)
+            if not problem and reading:
+                problem = _reading_assess(result, refs, reading)
             status.business_decision = "rejected" if problem else "accepted"
             return problem
 
     with llm.obs.span("evidence.assess"):
-        result = await llm.complete(ASSESS, data, refs, authorize, check)
+        result = await llm.complete(
+            READ_ASSESS if reading else ASSESS,
+            data,
+            (*refs, *reading.extra) if reading else refs,
+            authorize,
+            check,
+        )
     assessments = []
     for item in result.items:
         old = history.latest.get((item.evidence, item.hypothesis))
         assessments.append(
             Assessment(
-                judgment=item,
+                judgment=Judgment.model_validate(
+                    item.model_dump(include=set(Judgment.model_fields))
+                ),
+                basis=(
+                    (*item.also, *(reading.policy.table.refs if item.uses_table else ()))
+                    if reading
+                    else ()
+                ),
                 version=old.version + 1 if old else 1,
                 call_id=llm.attempts[-1].call_id,
             )

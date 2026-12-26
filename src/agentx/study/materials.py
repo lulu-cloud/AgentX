@@ -22,8 +22,9 @@ from agentx.evidence.materials import (
     Scope,
     Source,
 )
-from agentx.evidence.records import Hypothesis, Reconstruction, Review
+from agentx.evidence.records import Hypothesis, ReadingPolicy, Reconstruction, Review
 from agentx.llm import decode, encode, fingerprint
+from agentx.study.finance import check_cash_table, check_metric
 
 type Hash = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 type Symbol = Annotated[str, Field(pattern=r"^[0-9]{6}\.(SZ|SH)$")]
@@ -61,6 +62,7 @@ class Plan(Frozen):
     hypotheses_source: Label
     incoming: Annotated[tuple[Choice, ...], Field(min_length=1, max_length=8)]
     recall: Annotated[tuple[Choice, ...], Field(max_length=7)] = ()
+    reading: ReadingPolicy | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def consistent(self) -> Self:
@@ -82,6 +84,7 @@ class Plan(Frozen):
             incoming=tuple(choice.ref for choice in self.incoming),
             recall=tuple(choice.ref for choice in self.recall),
             hypotheses=self.hypotheses,
+            reading=self.reading,
             reconstruction=Reconstruction(
                 cutoff=self.cutoff,
                 limits=LIMITS,
@@ -506,6 +509,11 @@ class PackageReader:
         if plan.as_of > datetime.now(UTC):
             raise Rejected("study in future")
         self.review = plan.review()
+        self._share = frozenset(
+            self.review.incoming
+            + self.review.recall
+            + (plan.reading.grants if plan.reading else ())
+        )
         self.allow_model = allow_model
         index: dict[str, tuple[Package, ReportHeader, PriceFile | None, str, str]] = {}
         headers: dict[str, ReportHeader] = {}
@@ -550,12 +558,7 @@ class PackageReader:
             research != self.review.research
             or purpose != "research"
             or as_of != self.review.as_of
-            or (
-                share
-                and (
-                    not self.allow_model or ref not in self.review.incoming + self.review.recall
-                )
-            )
+            or (share and (not self.allow_model or ref not in self._share))
         ):
             raise PermissionError("study access denied")
         if ref not in self._index:
@@ -565,13 +568,24 @@ class PackageReader:
         _read(Path(package.path), 32_000_000, package.sha256)
         if kind == "market":
             return _market(report, price, row)
-        return _document(report, row, passage=kind == "passage")
+        source = _document(report, row, passage=kind == "passage")
+        if self.plan.reading and source.fact:
+            check_metric(source.slot[2:], source.fact.label, source.section)
+        return source
+
+    def verify_table(self, primary: tuple[Source, ...], sources: dict[str, Source]):
+        policy = self.plan.reading
+        if not policy or not policy.table or set(sources) != set(policy.table.refs):
+            raise Rejected("unapproved table")
+        return check_cash_table(policy.table, primary, sources)
 
     def selected(self) -> tuple[Source, ...]:
         refs = self.review.incoming + self.review.recall
         scope = self.scope()
         sources = tuple(scope.read(ref) for ref in refs)
         _check_selected_prices(sources)
+        if self.plan.reading and (table := self.plan.reading.table):
+            self.verify_table(sources, {ref: scope.read(ref) for ref in table.refs})
         texts = [s for s in sources if s.passage and s.ref in self.review.incoming]
         # Match Evidence's existing extraction grouping. Do not truncate text to fit.
         if (

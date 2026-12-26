@@ -53,6 +53,20 @@ def fixed_time(value: datetime) -> datetime:
 type Moment = Annotated[AwareDatetime, AfterValidator(fixed_time)]
 
 
+class FieldLocation(Frozen):
+    """Optional adapter projection. No requirement to invent a PDF position."""
+
+    provider: Key
+    dataset: Key
+    metric: Key
+    definition_version: Key
+    consolidation: Label
+    period_basis: Label
+    raw_unit: Label
+    # Pointer into the frozen response. Source.snapshot identifies its bytes.
+    pointer: Annotated[str, Field(pattern=r"^/[^\s]+$", max_length=160)]
+
+
 class Fact(Frozen):
     label: Label
     value: Annotated[str, Field(pattern=r"^-?[0-9]{1,24}(\.[0-9]{1,12})?$")]
@@ -85,6 +99,7 @@ class Source(Frozen):
     quality: Literal["valid", "insufficient", "unusable"]
     passage: Annotated[str, Field(min_length=1, max_length=1200)] | None
     fact: Fact | None
+    field: FieldLocation | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def consistent(self) -> Self:
@@ -107,6 +122,16 @@ class Source(Frozen):
             raise Rejected("missing passage, location or source time")
         if self.fact is not None and self.effective_on > self.available_at.date():
             raise Rejected("future observation")
+        if self.field and (
+            not self.fact
+            or self.page is not None
+            or self.paragraph is not None
+            or self.locator != self.field.pointer
+            or self.fetched_at is None
+            or len(self.snapshot) != 64
+            or not set(self.snapshot) <= set("0123456789abcdef")
+        ):
+            raise Rejected("invalid field provenance")
         return self
 
     @property
@@ -132,6 +157,7 @@ class Source(Frozen):
                 self.excerpt,
                 self.fact.model_dump() if self.fact else None,
                 self.quality,
+                *([self.field.model_dump()] if self.field else []),
             ]
         )
 

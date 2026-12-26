@@ -6,6 +6,8 @@ AgentX 是独立的智能体平台，首个应用是股票研究。它要能接�
 
 **Phase 2 已接入证据提取和评估。** 一条材料可以同时支持一种假设、反对另一种假设。下一季可以重新评估，保留旧判断及原始依据。[当前进度与评审状态](docs/STATUS.md)单列。第四轮增加[本机 Codex 与 DataX 冻结材料实验](docs/STUDY.md)。[独立评审与实测记录](docs/reviews/phase-02-study.md)说明 13 批研究的来源核对和模型解释限制。默认演示和 CI 仅用替身。Codex 实验与单独计费的 HTTP 适配器权限分开。
 
+第五轮在 Phase 2 中增加[邻段、有限补读和历史证据选择](docs/READING.md)。运行 `uv run --locked --offline python tests/reading_walkthrough.py` 可以看到四段输入如何只产生一条证据。合成演示不会调用真实服务。
+
 ## 两次研究如何共用一套证据
 
 在 AgentX 仓库根目录使用 Python 3.12 和 uv 0.11.32。安装锁定依赖后运行以下命令。默认 Fake Model 只读合成输入，使用临时 SQLite 内存库，不连接网络、Docker 或外部数据库。

@@ -16,7 +16,7 @@ from agentx.evidence.materials import (
     Rejected,
     Source,
 )
-from agentx.evidence.prompts import Judgment, Kind, Prose
+from agentx.evidence.prompts import Judgment, Kind, Prose, RowMatch
 from agentx.llm import Attempt
 
 
@@ -52,6 +52,49 @@ class Reconstruction(Frozen):
     hypotheses_source: Label
 
 
+class TableRefs(Frozen):
+    """An application-checked table is a group. No single fragment is admitted."""
+
+    title: Key
+    unit: Key
+    columns: Key
+    rows: Annotated[tuple[Key, ...], Field(min_length=2, max_length=4)]
+    notes: Annotated[tuple[Key, ...], Field(max_length=4)] = ()
+
+    @property
+    def refs(self) -> tuple[str, ...]:
+        return (self.title, self.unit, self.columns, *self.rows, *self.notes)
+
+
+class ReadingPolicy(Frozen):
+    """Exact additional sharing grants. Empty by default. One round, no external tools."""
+
+    passages: Annotated[tuple[Key, ...], Field(max_length=24)] = ()
+    history: Annotated[tuple[Key, ...], Field(max_length=32)] = ()
+    table: TableRefs | None = None
+    radius: Annotated[int, Field(ge=0, le=2)] = 1
+    history_limit: Annotated[int, Field(ge=0, le=4)] = 3
+    byte_limit: Annotated[int, Field(ge=1, le=12_000)] = 9_000
+
+    @property
+    def grants(self) -> tuple[str, ...]:
+        return self.passages + self.history + (self.table.refs if self.table else ())
+
+
+class ReadingStep(Frozen):
+    ref: Key
+    role: Literal["neighbor", "history", "lookup", "table"]
+    reason: Key
+    anchor: Key | None = None
+    query: Label | None = None
+    sent_bytes: int = 0
+
+
+class ReadingLog(Frozen):
+    steps: tuple[ReadingStep, ...]
+    rows: tuple[RowMatch, ...]
+
+
 class Review(Frozen):
     research: Positive
     run: Positive
@@ -63,6 +106,7 @@ class Review(Frozen):
     events: Annotated[tuple[Event, ...], Field(max_length=24)] = ()
     links: Annotated[tuple[Link, ...], Field(max_length=24)] = ()
     purpose: Literal["research"] = "research"
+    reading: ReadingPolicy | None = Field(default=None, exclude_if=lambda v: v is None)
     reconstruction: Reconstruction | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -74,12 +118,16 @@ class Review(Frozen):
         if not (self.incoming or self.recall or self.events):
             raise Rejected("empty review")
         refs = self.incoming + self.recall
+        if self.reading:
+            if not self.hypotheses or not refs:
+                raise Rejected("reading requires primary sources and hypotheses")
+            refs += self.reading.grants
         if len(set(refs)) != len(refs):
             raise Rejected("repeated selector")
         if len({h.id for h in self.hypotheses}) != len(self.hypotheses):
             raise Rejected("ambiguous hypothesis")
         if len(set(self.links)) != len(self.links) or any(
-            link.evidence not in refs for link in self.links
+            link.evidence not in self.incoming + self.recall for link in self.links
         ):
             raise Rejected("invalid evidence links")
         return self
@@ -93,12 +141,14 @@ class Evidence(Frozen):
     limitation: Prose | None
     question: Prose | None
     call_id: Positive | None
+    basis: tuple[Key, ...] = Field(default=(), exclude_if=lambda v: not v)
 
 
 class Assessment(Frozen):
     version: Positive
     call_id: Positive
     judgment: Judgment
+    basis: tuple[Key, ...] = Field(default=(), exclude_if=lambda v: not v)
 
 
 class Gap(Frozen):
@@ -125,6 +175,7 @@ class Receipt(Frozen):
     duplicates: tuple[tuple[Key, Key], ...]
     gaps: tuple[Gap, ...]
     assessed: tuple[Key, ...]
+    reading: ReadingLog | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class Batch(Frozen):
@@ -185,6 +236,12 @@ class History:
         changed = {event.target for event in pending}
         for batch in reversed(self.batches):
             if target in batch.assessments:
-                return not changed.isdisjoint(batch.receipt.assessed)
+                # A supplemental passage can alter several judgments, even when
+                # it never became a standalone entry or an explicit conflict.
+                refs = set(batch.receipt.assessed)
+                if batch.receipt.reading:
+                    for attempt in batch.attempts:
+                        refs.update(attempt.context)
+                return not changed.isdisjoint(refs)
             changed.update(e.target for e in batch.receipt.request.events)
         return True
