@@ -606,3 +606,175 @@ async def test_tampering_with_public_view_cannot_change_stored_evidence_or_futur
             s.pin() for s in before
         ]
         assert history.entries[before[1].ref].source.fact.value == "142.20"
+
+
+def post_window(*, raw=True):
+    data = report(raw=raw)
+    data["cutoff"] = data["market"]["cutoff"] = "2026-04-02"
+    metric = data["market"]["metrics"][0]
+    days = ("2026-03-26", "2026-03-27", "2026-03-30", "2026-03-31", "2026-04-01", "2026-04-02")
+    rows = []
+    for i, day in enumerate(days):
+        row = dict(
+            metric["inputs"][0],
+            day=day,
+            close=str(100 + i),
+            value=str(100 + i),
+            line=i + 1,
+            end_line=i + 1,
+            row_sha256=sha256(day.encode()).hexdigest(),
+        )
+        if raw:
+            row["json_pointer"] = f"/bars/{i}"
+        rows.append(row)
+    metric.update(
+        name="POST_RETURN5",
+        unit="ratio",
+        value="0.05000000",
+        day=days[-1],
+        start=days[0],
+        inputs=rows,
+        definition="披露日后五日简单收益率",
+    )
+    return data
+
+
+def select_market(tmp_path, data):
+    path = write_plan(tmp_path, data)
+    plan = load(path)
+    choice = plan["incoming"].pop()
+    for metric in data["market"]["metrics"]:
+        plan["incoming"].append(dict(choice, ref=f"11.{metric['name']}"))
+    path.write_text(encode(plan))
+    return PackageReader(path, allow_model=False)
+
+
+@pytest.mark.parametrize("fault", ["opposite", "pointer", "overlap", "same_start"])
+def test_reject_wrong_return_and_reused_file_positions(tmp_path, fault):
+    data = post_window(raw=fault in ("opposite", "pointer"))
+    metric = data["market"]["metrics"][0]
+    if fault == "opposite":
+        metric["value"] = "-0.05000000"
+    if fault == "pointer":
+        metric["inputs"][-1]["json_pointer"] = "/bars/0"
+    if fault == "overlap":
+        metric["inputs"][1]["end_line"] = 3
+    if fault == "same_start":
+        metric["inputs"][-1]["line"] = 1
+    reader = select_market(tmp_path, data)
+    with pytest.raises(Rejected):
+        preview(reader)
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_minified_json_and_multiline_csv_in_file_order_independent_of_trade_date(tmp_path, raw):
+    data = post_window(raw=raw)
+    for i, row in enumerate(data["market"]["metrics"][0]["inputs"]):
+        if raw:
+            row.update(line=1, end_line=1)
+        else:
+            row.update(line=20 - i * 2, end_line=21 - i * 2)
+    source = select_market(tmp_path, data).selected()[-1]
+    assert source.fact.value == "0.05000000" and len(source.fact.lineage) == 6
+
+
+@pytest.mark.parametrize(
+    ("last", "expected", "wrong"),
+    [
+        ("2.00000001", "0.00000000", "0.00000001"),
+        ("2.00000003", "0.00000002", "0.00000001"),
+        ("1.99999997", "-0.00000002", "-0.00000001"),
+        ("1.90", "-0.05000000", "0.05000000"),
+    ],
+)
+def test_return_uses_half_even_and_ignores_the_callers_rounding(
+    tmp_path, last, expected, wrong
+):
+    from decimal import ROUND_UP, localcontext
+
+    data = post_window()
+    metric = data["market"]["metrics"][0]
+    metric["inputs"][0].update(value="2", close="2")
+    metric["inputs"][-1].update(value=last, close=last)
+    with localcontext() as local:
+        local.prec = 3
+        local.rounding = ROUND_UP
+        metric["value"] = expected
+        assert select_market(tmp_path, data).selected()[-1].fact.value == expected
+        metric["value"] = wrong
+        with pytest.raises(Rejected, match="disagrees"):
+            preview(select_market(tmp_path, data))
+
+
+@pytest.mark.parametrize(
+    ("metric", "closes", "expected"),
+    [
+        ("PRE_MA5", [1, 2, 3, 4, 5], "3.00000000"),
+        ("PRE_RETURN5", [110, 102, 103, 104, 105, 100], "-0.09090909"),
+        ("PRE_DRAWDOWN60", [100, 120] + [90] * 58, "0.25000000"),
+        # Equal counts of +1/5 and -1/6. Population sigma is 11/60.
+        ("PRE_VOLATILITY20", [100, 120] * 10 + [100], "0.18333333"),
+    ],
+)
+def test_arithmetic_only_on_supplied_values(metric, closes, expected):
+    row = report()["market"]["metrics"][0]
+    line = row["inputs"][0]
+    row.update(
+        name=metric,
+        unit="CNY" if metric == "PRE_MA5" else "ratio",
+        value=expected,
+        inputs=[dict(line, close=str(n), value=str(n)) for n in closes],
+    )
+    materials._check_window_value(materials.Metric.model_validate_json(encode(row)))
+    row["value"] = "0.01000000"
+    with pytest.raises(Rejected, match="disagrees"):
+        materials._check_window_value(materials.Metric.model_validate_json(encode(row)))
+
+
+@pytest.mark.parametrize("raw", [True, False])
+def test_two_distinct_windows_cannot_reuse_the_same_source_position_for_different_days(
+    tmp_path, raw
+):
+    data = post_window(raw=raw)
+    data["market"]["metrics"].append(report(raw=raw)["market"]["metrics"][0])
+    with pytest.raises(Rejected, match="pointer|overlapping"):
+        preview(select_market(tmp_path, data))
+
+
+@pytest.mark.parametrize("fault", [True, False])
+def test_two_ohlc_fields_can_share_a_row_but_must_agree_on_its_close(tmp_path, fault):
+    data = report(raw=True)
+    opening = report(raw=True)["market"]["metrics"][0]
+    opening.update(name="PRE_OPEN", value="111.00")
+    opening["inputs"][0].update(value="111.00")
+    data["market"]["metrics"].append(opening)
+    if fault:
+        opening["inputs"][0].update(close="123.42")
+        with pytest.raises(Rejected, match="conflicting price"):
+            preview(select_market(tmp_path, data))
+    else:
+        assert preview(select_market(tmp_path, data))["max_pairs"] == 8
+
+
+@pytest.mark.parametrize("fault", ["high_below_open", "low_above_open", "different_end_day"])
+def test_joint_price_windows_must_have_consistent_ranges_and_dates(tmp_path, fault):
+    data = report(raw=True)
+    opening = report(raw=True)["market"]["metrics"][0]
+    other = report(raw=True)["market"]["metrics"][0]
+    opening.update(name="PRE_OPEN", value="141")
+    other.update(name="PRE_HIGH", value="140")
+    if fault == "low_above_open":
+        opening.update(value="110")
+        other.update(name="PRE_LOW", value="111")
+    if fault == "different_end_day":
+        opening.update(start="2026-03-23", day="2026-03-23", value="121")
+        opening["inputs"][0].update(
+            day=opening["day"],
+            json_pointer="/bars/1",
+            row_sha256="e" * 64,
+        )
+    for item in (opening, other):
+        item["inputs"][0].update(value=item["value"])
+    data["market"]["metrics"] = [opening, other]
+    with pytest.raises(Rejected, match="range|windows"):
+        preview(select_market(tmp_path, data))

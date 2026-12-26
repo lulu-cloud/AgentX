@@ -2,8 +2,9 @@
 
 import re
 from datetime import UTC, date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import ROUND_HALF_EVEN, Context, Decimal, DecimalException, localcontext
 from hashlib import sha256
+from itertools import accumulate, pairwise
 from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Literal, Self
@@ -298,16 +299,98 @@ _PRICE = {
 }
 
 
+def _check_locations(lines: tuple[PriceInput, ...]) -> None:
+    """A physical source can recur in several windows only for the same observation."""
+    days: dict[date, PriceInput] = {}
+    for line in lines:
+        # Different OHLC fields share the same row. Compare its identity and close.
+        normalized = line.model_copy(update={"value": line.close})
+        if days.setdefault(line.day, normalized) != normalized:
+            raise Rejected("conflicting price row for one day")
+    unique = days.values()
+    if len({row.row_sha256 for row in unique}) != len(days):
+        raise Rejected("reused price row")
+    if len({row.channel for row in unique}) != 1:
+        raise Rejected("mixed file representation")
+    if lines[0].channel == "tencent_unadjusted_daily":
+        # A minified JSON file can contain all observations on one physical line.
+        if len({row.json_pointer for row in unique}) != len(days):
+            raise Rejected("reused price pointer")
+    else:
+        # CSV records may span lines and their physical order need not match trading days.
+        intervals = sorted((row.line, row.end_line) for row in unique)
+        if any(right[0] <= left[1] for left, right in pairwise(intervals)):
+            raise Rejected("overlapping price rows")
+
+
+def _check_selected_prices(sources: tuple[Source, ...]) -> None:
+    """Selected windows must describe one price history per file and disclosure."""
+    files: dict[str, list[PriceInput]] = {}
+    windows: dict[tuple[str, date, str], tuple[date, ...]] = {}
+    prices: dict[tuple[str, date], dict[str, Decimal]] = {}
+    for source in sources:
+        if source.page is not None or source.fact is None:
+            continue
+        rows = tuple(PriceInput.model_validate_json(row) for row in source.fact.lineage)
+        files.setdefault(source.document, []).extend(rows)
+        side, field = source.slot.split("_", 1)
+        key = (source.document, source.disclosed_on, side)
+        # Compare overlapping sessions starting at the disclosure boundary.
+        dates = tuple(row.day for row in rows)
+        if side == "PRE":
+            dates = dates[::-1]
+        old = windows.get(key, ())
+        overlap = min(len(old), len(dates))
+        if dates[:overlap] != old[:overlap]:
+            raise Rejected("conflicting disclosure windows")
+        if len(dates) > len(old):
+            windows[key] = dates
+        if len(rows) == 1:
+            bar = prices.setdefault((source.document, rows[0].day), {})
+            value = Decimal(source.fact.value)
+            if bar.setdefault(field, value) != value:
+                raise Rejected("conflicting observations of one daily field")
+    for bar in prices.values():
+        if "OPEN" in bar and not (
+            bar.get("LOW", bar["OPEN"]) <= bar["OPEN"] <= bar.get("HIGH", bar["OPEN"])
+        ):
+            raise Rejected("inconsistent daily range")
+    for inputs in files.values():
+        _check_locations(tuple(inputs))
+
+
+def _check_window_value(item: Metric) -> None:
+    """Verify only an existing v1 observation. Never fill or emit a replacement metric."""
+    closes = tuple(Decimal(row.close) for row in item.inputs)
+    try:
+        with localcontext(Context(prec=40, rounding=ROUND_HALF_EVEN)):
+            if "_RETURN" in item.name:
+                expected = closes[-1] / closes[0] - 1
+            elif item.name.startswith("PRE_MA"):
+                expected = sum(closes) / len(closes)
+            elif item.name == "PRE_DRAWDOWN60":
+                expected = max(
+                    1 - price / peak
+                    for price, peak in zip(closes, accumulate(closes, max), strict=True)
+                )
+            elif item.name == "PRE_VOLATILITY20":
+                returns = tuple(end / start - 1 for start, end in pairwise(closes))
+                mean = sum(returns) / len(returns)
+                expected = (sum((x - mean) ** 2 for x in returns) / len(returns)).sqrt()
+            else:
+                raise Rejected("unknown price window")
+            if expected.quantize(Decimal("0.00000001")) != Decimal(item.value):
+                raise Rejected("price result disagrees with inputs")
+    except DecimalException:
+        raise Rejected("unrepresentable price window") from None
+
+
 def _price_lineage(item: Metric, archive: PriceFile) -> None:
     if _PRICE.get(item.name) != (item.unit, len(item.inputs)):
         raise Rejected("unsupported metric, unit or input count")
-    if (
-        len({line.provider for line in item.inputs}) != 1
-        or len({line.row_sha256 for line in item.inputs}) != len(item.inputs)
-        or len({(line.line, line.end_line, line.json_pointer) for line in item.inputs})
-        != len(item.inputs)
-    ):
-        raise Rejected("mixed or repeated price source")
+    if len({line.provider for line in item.inputs}) != 1:
+        raise Rejected("mixed price providers")
+    _check_locations(item.inputs)
     observed = (archive.fetched_at or archive.imported_at).astimezone(MARKET_TZ)
     if item.day > observed.date() or (item.day == observed.date() and observed.hour < 15):
         raise Rejected("price not available when collected")
@@ -330,6 +413,8 @@ def _price_lineage(item: Metric, archive: PriceFile) -> None:
         or ("_RETURN" in item.name and value < -1)
     ):
         raise Rejected("invalid price observation")
+    if len(item.inputs) > 1:
+        _check_window_value(item)
 
 
 def _market(report: ReportHeader, archive: PriceFile, row: str) -> Source:
@@ -486,6 +571,7 @@ class PackageReader:
         refs = self.review.incoming + self.review.recall
         scope = self.scope()
         sources = tuple(scope.read(ref) for ref in refs)
+        _check_selected_prices(sources)
         texts = [s for s in sources if s.passage and s.ref in self.review.incoming]
         # Match Evidence's existing extraction grouping. Do not truncate text to fit.
         if (
