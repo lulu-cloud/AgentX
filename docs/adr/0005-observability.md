@@ -52,3 +52,9 @@ OpenTelemetry API 与 SDK 由 uv 锁定，使用其 SpanProcessor 与 ReadableSp
 ## 第三轮补充
 
 [0006](0006-evidence.md) 按负责人补充评审的 P2-01 单列程序执行结果和业务判定。预登记 evidence.read、evidence.extract、evidence.assess、evidence.validate、evidence.register、evidence.review 和 llm.generate。只有证据操作允许增加 business_decision。经[第三轮首审 P2-04](../reviews/phase-02.md)修正，值限定为 accepted、rejected、insufficient、irrelevant、mixed、no_candidates 和 duplicate。登记缺口成功可以与未采纳任何段落同时成立。JSON 与 SDK Span 同源。原始引用、解释、冲突、模型身份、Prompt、Schema、回执和预算留在受限业务路径。诊断仅使用受控身份、计量与分类。
+
+## 第四轮补充 · 同一棵 Trace 使用同一时间基准
+
+[Observability.span](../../src/agentx/observability.py) 在根作用域取一次 UTC 墙钟与单调钟的纳秒差值，放在当前 `_Frame` 中。开始或结束时，将这个差值加到单调钟读数上得到整棵树共用的时间戳。JSON 完成时间与 SDK 结束时间来自同一次投影，`duration_ms` 仍只取单调钟差。独立的并发根各自校时，过期父作用域也不会把旧基准带入新树。
+
+这让同一棵树内的先后顺序不受系统校时影响。代价是长调用期间发生的系统校时要到下一棵树才反映出来，不能从不同树的时间戳推断严格因果。真正比父任务活得更久的异步子任务保留完整时长。[合成时钟测试](../../tests/test_observability.py)覆盖前跳、回跳、并发和真实跨界的子任务。

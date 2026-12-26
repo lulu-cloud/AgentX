@@ -61,6 +61,7 @@ class Usage:
 class _Frame:
     span: Span | None
     ids: dict[str, int]
+    epoch_offset_ns: int
     active: bool = True
 
 
@@ -208,9 +209,12 @@ class Observability:
         if type(retry_of) is int and 0 < retry_of < 1 << 63:
             fields["retry_of"] = retry_of
 
-        started_ns = time.time_ns()
+        # Sample wall time once per active tree. Independent wall-clock adjustments
+        # must not shift a nested span relative to its parent or siblings.
         before = time.monotonic_ns()
-        frame = _Frame(None, ids)
+        offset = parent.epoch_offset_ns if parent else time.time_ns() - before
+        started_ns = before + offset
+        frame = _Frame(None, ids, offset)
         if self._tracing is not None:
             try:
                 frame.span = self._tracing.start(
