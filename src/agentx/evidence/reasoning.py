@@ -44,18 +44,18 @@ def _prose(*fields: str) -> bool:
 
 
 def _reading_prose(*fields: str) -> bool:
-    # In 同一年度, 同一 compares identities. Limit this reading to named
-    # calendar units, not durations or 合同一年度. Only change the validation
-    # view. Preserve the model's exact text and check the rest of every field.
     for text in fields:
+        if _prose(text):
+            continue
+        # Only reconsider a rejected field containing a same-period comparison.
+        # Never alter the stored text or interpret 合同一年度 as an identity.
         view = re.sub(r"(?<!合)同一(?=年度|月份|日期)", "同", text)
-        if not _prose(view):
+        if view == text or not _prose(view):
             return False
-        # Do not newly admit a mixed comparison with a counted interval.
-        if view != text and re.search(
-            r"[零〇一二两三四五六七八九十百千万亿](?:个(?:年度?|月|季度|交易日|工作日)|季|周|天|次|笔)",
-            view,
-        ):
+        # Exclude unambiguous lexical uses. Any remaining numeral blocks
+        # the exception, regardless of its classifier or position in the field.
+        rest = re.sub(r"一致|一次性|统一|唯一", "", unicodedata.normalize("NFKC", view))
+        if any(c.isnumeric() or c in "两俩半" for c in rest):
             return False
     return True
 

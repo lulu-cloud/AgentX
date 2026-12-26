@@ -496,3 +496,65 @@ async def test_same_year_does_not_exempt_numbers_dates_or_links(question):
         with pytest.raises(Conflict, match="prior request"):
             await svc.register(local("orders"))
         assert len(script.data) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stage,field",
+    [
+        ("extract", "question"),
+        ("extract", "interpretation"),
+        ("extract", "limitation"),
+        ("assess", "rationale"),
+        ("assess", "limitation"),
+        ("assess", "alternative"),
+        ("assess", "question"),
+    ],
+)
+@pytest.mark.parametrize(
+    "quantity",
+    ["分三期", "两个星期", "三百箱", "五个自然日", "一个半月", "两张发票", "四个客户"],
+)
+async def test_same_period_never_exempts_other_quantities(stage, field, quantity):
+    script = Script()
+
+    def edit(answer):
+        item = answer["items"][0]
+        if ("claim" in item) == (stage == "extract"):
+            target = item["claim"] if stage == "extract" and field != "question" else item
+            target[field] = wording
+
+    script.edit = edit
+    async with study(
+        reader(source("orders")), FakeModel(script), Limits(max_attempts=1)
+    ) as svc:
+        for run, period in enumerate(("年度", "月份", "日期"), 1):
+            wording = f"请核对同一{period}的记录，涉及{quantity}。"
+            with pytest.raises(ModelError, match="rejected"):
+                await svc.register(local("orders", run=run))
+        assert not (await history(svc)).batches
+        rejected = [a for a in await attempted(svc) if a.outcome == "rejected"]
+        assert [a.prompt for a in rejected] == [f"{stage}.v2"] * 3
+
+
+@pytest.mark.asyncio
+async def test_same_period_lexical_uses_remain_verbatim_in_both_stages():
+    question = "同一年度是否一致？"
+    explanation = "同一月份的一次性收益需要核对。"
+    script = Script()
+
+    def edit(answer):
+        item = answer["items"][0]
+        item["question"] = question
+        if "claim" in item:
+            item["claim"]["interpretation"] = explanation
+        else:
+            item["rationale"] = explanation
+
+    script.edit = edit
+    async with study(reader(source("orders")), FakeModel(script)) as svc:
+        batch = await svc.register(local("orders"))
+        assert batch.entries[0].question == question
+        assert batch.entries[0].interpretation == explanation
+        assert batch.assessments[0].judgment.question == question
+        assert batch.assessments[0].judgment.rationale == explanation
