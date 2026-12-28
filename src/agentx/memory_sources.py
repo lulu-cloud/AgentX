@@ -273,11 +273,13 @@ class Sources:
         subjects = (data["subject"],) if kind == "factual" else inputs.dossier.subjects
         replaces = ()
         if kind == "factual":
-            replaces = tuple(
-                f"{rid}:{e.target}"
-                for e in history.events
-                if e.action == "correct" and e.related == item
-            )
+            # Walk only explicit, chronologically linked corrections in this study.
+            # Never authorize an intermediate revision as a current fact.
+            ancestors = {item}
+            for change in reversed(history.events):
+                if change.action == "correct" and change.related in ancestors:
+                    ancestors.add(change.target)
+            replaces = tuple(f"{rid}:{old}" for old in sorted(ancestors - {item}))
         elif kind == "hypothesis" and (old := data["hypothesis"]["replaces"]):
             replaces = (f"{rid}:{old}",)
         return Verified(
@@ -288,4 +290,5 @@ class Sources:
             lock,
             subjects=subjects,
             replaces=replaces,
+            allowed_kinds=("experience",) if kind.startswith("review-") else None,
         )

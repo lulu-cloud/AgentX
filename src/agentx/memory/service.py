@@ -58,7 +58,7 @@ class Memory:
         if self._access.role not in {"reviewer", "owner"}:
             raise PermissionError("review rights required")
 
-    async def _guard(self, refs: tuple[Ref, ...], *, share=False) -> Guard:
+    async def _guard(self, slot: Slot, refs: tuple[Ref, ...], *, share=False) -> Guard:
         with self._obs.span("memory.authorize"):
             self._authorize()
             if type(share) is not bool or (share and not self._access.model):
@@ -68,27 +68,46 @@ class Memory:
                 proof = await self._authority.resolve(self._access, ref, share=share)
                 if proof.ref != ref:
                     raise PermissionError("different source")
+                if proof.allowed_kinds is not None and slot.kind not in proof.allowed_kinds:
+                    raise PermissionError("source not allowed for this purpose")
                 proofs.append(proof)
             guard = Guard(self._authorize, tuple(proofs))
             guard.check()
             return guard
 
-    async def history(self, slot: Slot) -> tuple[Event, ...]:
+    async def version(self, slot: Slot) -> int:
+        """Reviewers can isolate a known slot even when its contents are inaccessible."""
         with self._obs.span("memory.audit"):
             self._audit()
             events = await self._store.events(self._scope, Slot.model_validate(slot))
+            self._audit()
+            return len(events)
+
+    async def history(self, slot: Slot, *, version: int | None = None) -> tuple[Event, ...]:
+        with self._obs.span("memory.audit"):
+            self._audit()
+            slot = Slot.model_validate(slot)
+            events = await self._store.events(self._scope, slot)
+            if version is not None and (
+                type(version) is not int or not 1 <= version <= len(events)
+            ):
+                raise ValueError("unknown revision")
+            selected = events if version is None else (events[version - 1],)
             guard = await self._guard(
-                tuple(r for event in events for r in event.inputs + event.refs)
+                slot, tuple(r for event in selected for r in event.inputs + event.refs)
             )
             await self._store.verify(self._scope, events[-1:], guard)
             guard.check()
-            return events
+            return selected
 
     async def call(self, key: str) -> tuple[Call, ...]:
         with self._obs.span("memory.audit"):
             self._audit()
             calls = await self._store.calls(self._scope, key)
-            guard = await self._guard(tuple(r for c in calls for r in c.refs))
+            if not calls:
+                self._audit()
+                return ()
+            guard = await self._guard(calls[0].slot, tuple(r for c in calls for r in c.refs))
             await self._store.verify(self._scope, (), guard)
             if calls != await self._store.calls(self._scope, key):
                 raise Conflict("call changed during review")
@@ -103,7 +122,7 @@ class Memory:
             for event in {e.slot: e for e in events}.values():
                 if event.status in {"pending", "conflict"}:
                     try:
-                        guard = await self._guard(event.inputs + event.refs)
+                        guard = await self._guard(event.slot, event.inputs + event.refs)
                     except PermissionError:
                         continue
                     if all(p.current for p in guard.proofs):
@@ -143,36 +162,41 @@ class Memory:
             # Build only a request-local index. Never fall back to a superseded version.
             heads = {e.slot: e for e in events}
             snapshot = {e.slot: e for e in events if e.at <= at}
-            candidates, excluded, proofs, verified = [], [], [], []
+            candidates, excluded, proofs = [], [], []
             hidden = {}
             for slot, head in heads.items():
                 event = snapshot.get(slot)
                 if not event or (event != head and not query.historical):
-                    excluded.append(Excluded(reason="superseded" if event else "future"))
-                    continue
-                try:
-                    guard = await self._guard(event.refs, share=share)
-                except PermissionError:
-                    # A non-shareable exception must not silently enable a broader rule.
-                    if slot.kind == "identity" and not outside(event, query, at, now):
+                    reason = "superseded" if event else "future"
+                else:
+                    # Structural exclusions never return identifiers. Avoid loading
+                    # irrelevant source text solely to report that it was excluded.
+                    reason = outside(event, query, at, now)
+                if not reason:
+                    try:
+                        guard = await self._guard(slot, event.refs, share=share)
+                    except PermissionError:
+                        reason = "denied"
+                if reason:
+                    # Excluded exceptions that apply at either endpoint must not
+                    # enable an incompatible broader preference.
+                    if slot.kind == "identity" and (
+                        (event and not outside(event, query, at, at))
+                        or (not query.historical and not outside(head, query, now, now))
+                    ):
                         hidden[slot.topic] = max(specificity(slot), hidden.get(slot.topic, -1))
-                    excluded.append(Excluded(reason="denied"))
+                    excluded.append(Excluded(reason=reason))
                     continue
                 entry = rank(event, guard, query, at, now)
                 if isinstance(entry, str):
-                    visible = event.status == "active" or self._access.role in {
-                        "owner",
-                        "reviewer",
-                    }
-                    excluded.append(Excluded(reason=entry, slot=slot if visible else None))
+                    excluded.append(Excluded(reason=entry, slot=slot))
                 else:
                     candidates.append(entry)
                 proofs.extend(guard.proofs)
-                verified.append(head)
             with self._obs.span("memory.trim"):
                 hits, context, size = trim(candidates, excluded, query, hidden)
             guard = Guard(self._authorize, tuple(proofs))
-            await self._store.verify(self._scope, tuple(verified), guard)
+            await self._store.verify(self._scope, tuple(heads.values()), guard, complete=True)
             guard.check()
             return Recall(
                 hits=hits,
@@ -202,7 +226,7 @@ class Memory:
             prior = prefix[-1] if prefix else None
             check_command(self._access, cmd, prior)
             inputs = dependencies(cmd, prior)
-            guard = await self._guard(inputs, share=bool(prompt))
+            guard = await self._guard(cmd.slot, inputs, share=bool(prompt))
             if cmd.action != "register" and not all(p.current for p in guard.proofs):
                 raise Conflict("historical basis requires revalidation")
             request = fingerprint(
@@ -225,7 +249,9 @@ class Memory:
                 saved = history[cmd.expected]
                 if saved.request != request:
                     raise Conflict("operation or version already used")
-                guard = await self._guard(saved.inputs + saved.refs, share=bool(prompt))
+                guard = await self._guard(
+                    cmd.slot, saved.inputs + saved.refs, share=bool(prompt)
+                )
                 await self._store.verify(self._scope, history[-1:], guard)
                 guard.check()
                 return Result(event=saved, duplicate=True)
@@ -284,13 +310,20 @@ class Memory:
                 attempt=attempt,
                 advice=prepared if accepted else None,
             )
+            pending = attempt.outcome == "pending"
+            if pending:
+                # Only the winner of the unique claim may append a terminal receipt.
+                await self._store.record(call, guard)
             try:
-                await self._store.record(
-                    call, guard if accepted or attempt.outcome == "pending" else None
-                )
-            except PermissionError:
-                # Preserve metering without storing derived text after a mid-call revocation.
-                if accepted:
+                if pending:
+                    await self._store.preflight(call, guard)
+                    guard.check()
+                else:
+                    await self._store.record(call, guard if accepted else None)
+            except (PermissionError, Conflict):
+                # Keep valid metering, never a derived answer after loss of authority.
+                # Erasure also forbids re-creating even a metering row in that slot.
+                if pending or accepted:
                     failure = call.model_copy(
                         update={
                             "advice": None,

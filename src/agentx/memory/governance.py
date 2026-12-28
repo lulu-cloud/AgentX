@@ -86,7 +86,7 @@ def check_command(access: Access, cmd: Command, prior: Event | None):
             and access.role not in {"owner", "reviewer"}
         )
         or (not owner and (cmd.protect or action == "declare"))
-        or (kind == "identity" and action in {"approve", "reject"} and not owner)
+        or (kind == "identity" and action in {"approve", "reject", "invalidate"} and not owner)
         or (prior and prior.protected and action not in {"use", "forget"} and not owner)
     ):
         raise PermissionError("not authorized")
@@ -112,6 +112,9 @@ def check_command(access: Access, cmd: Command, prior: Event | None):
             raise Conflict("nothing to review")
         if action == "approve" and prior.status == "conflict" and not cmd.content:
             raise ValueError("explicit conflict resolution required")
+    elif action == "invalidate" and kind in {"identity", "experience"}:
+        if not prior or prior.status not in {"active", "pending", "conflict"}:
+            raise Conflict("no live or pending version")
     elif action in {"consolidate", "forget", "use", "archive", "invalidate"}:
         if not prior or prior.status != "active":
             raise Conflict("requires active version")
@@ -120,8 +123,19 @@ def check_command(access: Access, cmd: Command, prior: Event | None):
     elif action in {"propose", "extract"}:
         if kind not in {"identity", "experience"}:
             raise ValueError("use authoritative registration")
-        if prior and (prior.status in {"pending", "conflict"} or prior.protected):
-            raise Conflict("resolve the pending or protected version first")
+        if prior and prior.status in {"pending", "conflict"}:
+            raise Conflict("resolve the pending version first")
+        if (
+            prior
+            and prior.protected
+            and not (
+                owner
+                and action == "propose"
+                and kind == "experience"
+                and prior.status in {"invalid", "rejected"}
+            )
+        ):
+            raise Conflict("resolve the protected version first")
         if prior and prior.status == "active" and action == "extract":
             raise Conflict("compare against the active version first")
 
@@ -130,6 +144,7 @@ def dependencies(cmd: Command, prior: Event | None) -> tuple[Ref, ...]:
     if (
         not prior
         or cmd.action in {"register", "declare"}
+        or (cmd.action == "invalidate" and cmd.slot.kind in {"experience", "identity"})
         or (cmd.action in {"extract", "propose"} and prior.status != "active")
     ):
         return cmd.refs
@@ -230,6 +245,15 @@ def decide(
         (proof,) = guard.proofs
         if not proof.declaration:
             raise PermissionError("explicit confirmation required")
+        if any(
+            ref.kind == proof.ref.kind
+            and ref.key == proof.ref.key
+            and ref.version >= proof.ref.version
+            for event in history
+            if event.action == "declare"
+            for ref in event.refs
+        ):
+            raise Conflict("declaration version already used or superseded")
         actor, protected, status, approved = "user", True, "active", now
         content = Content(
             text=proof.text,
@@ -293,6 +317,13 @@ def decide(
                     old.approved_at,
                 )
                 decision = "reject_restore"
+        elif action == "invalidate" and cmd.slot.kind in {"experience", "identity"}:
+            # Isolate without reading or copying a withdrawn proposal. The prior event
+            # stays behind its own access checks. No previous text becomes active.
+            status = "invalid"
+            content = approved = last_use = None
+            demoted = False
+            uses = 0
         else:
             status = "invalid" if action == "invalidate" else "archived"
     elif action == "use":

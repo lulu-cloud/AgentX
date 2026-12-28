@@ -80,8 +80,6 @@ def specificity(slot: Slot):
 def rank(event: Event, guard: Guard, query: Query, at: datetime, now: datetime):
     slot = event.slot
     past = query.historical and at < now
-    if excluded := outside(event, query, at, now):
-        return excluded
     if not event.content and query.subject:
         subjects = guard.proofs[0].subjects
         if subjects and query.subject not in subjects:

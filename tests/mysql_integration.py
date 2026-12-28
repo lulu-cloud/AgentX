@@ -557,3 +557,12 @@ async def test_memory_separate_retention_account_erases_one_slot(app):
                 "memory_events",
             ]
         await purge(sessions, privileged)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["pending", "accepted"])
+async def test_memory_uses_current_evidence_before_dispatch_and_receipt(app, when):
+    from memory_checks import withdrawal_window
+
+    async with open_database(app, pool_size=1, pool_timeout=1) as sessions:
+        await withdrawal_window(sessions, when=when)

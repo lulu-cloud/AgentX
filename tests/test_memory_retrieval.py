@@ -288,3 +288,23 @@ async def test_disallowed_specific_preference_cannot_expose_or_revert_to_global(
         assert hidden.context == "[]" and private.text not in hidden.model_dump_json()
         assert all(e.slot is None for e in hidden.excluded)
         assert (await memory.recall(Query(scene="聊天"), share=True)).hits[0].slot == SHORT
+
+
+async def test_superseded_exception_blocks_wrong_general_preference():
+    brief = SIMPLE.model_copy(update={"key": "shorter", "text": "学习时尽量简短。"})
+    sources = Sources(CASE, notes=(SIMPLE, DETAIL, brief))
+    clock = NOW
+    async with disposable() as sessions, Observability(stream=StringIO()) as obs:
+        memory = Memory(SQLStore(sessions), sources, obs, OWNER, clock=lambda: clock)
+        for slot, n, expected in ((SHORT, DETAIL, 0), (LONG, SIMPLE, 0), (LONG, brief, 1)):
+            if expected:
+                clock += timedelta(hours=1)
+            ref = await sources.pin("note", n.key, 1)
+            await memory.write(command("declare", expected, key=n.key, slot=slot, refs=(ref,)))
+        then = Query(scene="学习", as_of=NOW)
+        assert not (await memory.recall(then)).hits
+        assert not (await memory.recall(then, share=True)).hits
+        (old,) = (await memory.recall(then.model_copy(update={"historical": True}))).hits
+        assert old.historical and old.content.text == SIMPLE.text
+        assert (await memory.recall(Query(scene="学习"))).hits[0].content.text == brief.text
+        assert (await memory.recall(Query(scene="聊天"))).hits[0].content.text == DETAIL.text

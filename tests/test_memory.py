@@ -539,3 +539,76 @@ async def test_model_free_cannot_slip_past_live_reservation(case):
     await memory.write(command("extract", key="same", refs=(pin,)), OtherAction(scripted))
     assert not await memory.history(other)
     assert len(await memory.history(SLOT)) == 1
+
+
+@pytest.mark.parametrize("when", ["pending", "accepted"])
+async def test_withdrawal_window(when):
+    from memory_checks import withdrawal_window
+
+    async with disposable() as sessions:
+        async with sessions.kw["bind"].begin() as tx:
+            await tx.run_sync(evidence.create_all)
+            await tx.run_sync(research.create_all)
+        await withdrawal_window(sessions, when=when)
+
+
+async def test_erasure_before_dispatch_must_send_nothing(case):
+    memory, sources, store, obs = case
+    await create(memory, sources)
+    sent = []
+
+    class Erase(SQLStore):
+        async def record(self, call, guard):
+            await super().record(call, guard)
+            if call.attempt.outcome == "pending":
+                await memory.erase(SLOT, confirmed=True)
+                assert not await memory.history(SLOT)
+
+    def answer(req):
+        sent.append(req)
+        return scripted(req)
+
+    actor = Memory(Erase(store._sessions), sources, obs, OWNER)
+    with pytest.raises(PermissionError):
+        await actor.write(command("forget", 2), FakeModel(answer))
+    assert not sent
+    assert not await memory.call("forget-2")
+
+
+async def test_revoked_conflict_can_be_invalidated_without_seeing_it(case):
+    memory, sources, store, obs = case
+    item = await create(memory, sources)
+    pin = await sources.pin("note", "index", 1)
+    await memory.write(command("consolidate", 2, refs=(pin,)), FakeModel(scripted))
+    sources.revoked.add("index")
+    assert not await memory.pending() and not (await memory.recall(TASK)).hits
+    with pytest.raises(PermissionError):
+        await memory.write(command("reject", 3))
+    with pytest.raises(PermissionError):
+        await memory.write(command("approve", 3, content=LESSON))
+    blind = command("invalidate", 3)
+    editor = Memory(store, sources, obs, OWNER.model_copy(update={"role": "editor"}))
+    with pytest.raises(PermissionError):
+        await editor.write(blind)
+    assert await memory.version(SLOT) == 3
+    with pytest.raises(PermissionError):
+        await editor.version(SLOT)
+    with pytest.raises(Conflict):
+        await memory.write(command("invalidate", 2))
+    result = await memory.write(blind)
+    assert result.event.status == "invalid" and not result.event.content
+    assert not result.event.inputs and not result.event.refs
+    assert pin.binding not in result.model_dump_json()
+    assert REVISION.text not in result.model_dump_json()
+    assert (await memory.write(blind)).duplicate
+    assert not (await memory.recall(TASK)).hits
+    await memory.write(command("propose", 4, refs=item.refs, content=LESSON))
+    assert not (await memory.recall(TASK)).hits
+    await memory.write(command("approve", 5))
+    assert (await memory.recall(TASK)).hits[0].content == LESSON
+    assert (await memory.history(SLOT, version=6))[0].content == LESSON
+    assert (await memory.history(SLOT, version=2))[0].content == LESSON
+    with pytest.raises(PermissionError):
+        await memory.history(SLOT, version=3)
+    with pytest.raises(PermissionError):
+        await memory.history(SLOT)

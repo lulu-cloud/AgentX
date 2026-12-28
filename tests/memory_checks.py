@@ -248,3 +248,59 @@ async def purge(sessions, retention):
                     )
                     == expected
                 )
+
+
+async def withdrawal_window(sessions, *, when):
+    """Withdraw a real synthetic Evidence entry on either side of the provider boundary."""
+    from agentx._evidence_example import SECOND
+    from agentx.evidence.records import Event, Review
+
+    reader = example_reader()
+    rid = reader.research = 81 if when == "pending" else 82
+    inputs = example_inputs(reader)
+    study = CASE.model_copy(update={"space": f"dispatch-{rid}"})
+    user = OWNER.model_copy(update={"scope": study})
+    sent = []
+    async with asyncio.timeout(10), Observability(stream=StringIO()) as obs:
+        registry = EvidenceService(reader, Journal(sessions), fake(), obs)
+        await registry.register(inputs.reviews[0])
+        sources = Sources(study, Research(sessions, obs), studies=(inputs,))
+        pin = await sources.pin("factual", f"{rid}:inventory", 1)
+
+        async def withdraw():
+            await registry.register(
+                Review(
+                    research=rid,
+                    run=11,
+                    as_of=SECOND,
+                    topic="撤回",
+                    incoming=(),
+                    events=(Event(action="withdraw", target="inventory", reason="撤回"),),
+                )
+            )
+            with pytest.raises(PermissionError):
+                await sources.resolve(user, pin, share=True)
+
+        class Interrupt(SQLStore):
+            async def record(self, call, guard):
+                if when == "accepted" and call.attempt.outcome == "accepted":
+                    await withdraw()
+                await super().record(call, guard)
+                if when == "pending" and call.attempt.outcome == "pending":
+                    await withdraw()
+
+        def answer(req):
+            sent.append(req)
+            return scripted(req)
+
+        store = Interrupt(sessions)
+        memory = Memory(store, sources, obs, user)
+        cmd = command("extract", refs=(pin,))
+        with pytest.raises(PermissionError):
+            await memory.write(cmd, FakeModel(answer))
+        assert len(sent) == int(when == "accepted")
+        assert not await memory.history(SLOT)
+        receipt = (await store.calls(study, cmd.key))[-1]
+        assert receipt.attempt.outcome == "denied" and receipt.advice is None
+        if when == "accepted":
+            assert receipt.attempt.input_tokens

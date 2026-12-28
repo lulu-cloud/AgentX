@@ -53,13 +53,14 @@ async def _open(tx, scope, slot):
         raise PermissionError("entry erased")
 
 
-async def _head(tx, scope, slot):
-    return await tx.scalar(
+async def _head(tx, scope, slot, *, lock=False):
+    query = (
         sa.select(events.c.digest)
         .where(events.c.scope == scope, events.c.slot == slot)
         .order_by(events.c.version.desc())
         .limit(1)
     )
+    return await tx.scalar(query.with_for_update(read=True) if lock else query)
 
 
 class SQLStore:
@@ -142,8 +143,8 @@ class SQLStore:
             await _open(tx, scope, slot)
             if guard:
                 await guard.fence(tx)
-            if intent and await _head(tx, scope, slot) != call.previous:
-                raise Conflict("memory changed before model dispatch")
+            if guard and await _head(tx, scope, slot, lock=not intent) != call.previous:
+                raise Conflict("memory changed during model operation")
             await tx.execute(
                 calls.insert().values(
                     scope=scope,
@@ -156,6 +157,35 @@ class SQLStore:
             )
             if guard:
                 guard.check()
+
+    async def preflight(self, intent: Call, guard: Guard):
+        """Fresh short transaction after the intent commits, before provider dispatch."""
+        scope, slot = intent.scope.digest, intent.slot.digest
+        async with self._transaction() as tx:
+            marker = sa.select(calls.c.payload).where(_marker(scope, slot))
+            if await tx.scalar(marker.with_for_update(read=True)) != "open":
+                raise PermissionError("entry erased")
+            rows = (
+                await tx.execute(
+                    calls.select()
+                    .where(
+                        calls.c.scope == scope,
+                        calls.c.operation == fingerprint(intent.key),
+                        calls.c.stage.in_(("intent", "receipt")),
+                    )
+                    .with_for_update(read=True)
+                )
+            ).all()
+            if (
+                len(rows) != 1
+                or rows[0].stage != "intent"
+                or _restore(Call, rows[0], intent.scope) != intent
+            ):
+                raise Conflict("unconfirmed model intent")
+            await guard.fence(tx)
+            if await _head(tx, scope, slot, lock=True) != intent.previous:
+                raise Conflict("memory changed before model dispatch")
+            guard.check()
 
     async def append(self, event: Event, guard: Guard):
         scope, slot, operation = event.scope.digest, event.slot.digest, fingerprint(event.key)
@@ -188,12 +218,25 @@ class SQLStore:
             )
             guard.check()
 
-    async def verify(self, scope: Scope, heads: tuple[Event, ...], guard: Guard):
+    async def verify(
+        self, scope: Scope, heads: tuple[Event, ...], guard: Guard, *, complete: bool = False
+    ):
         async with self._transaction() as tx:
             await guard.fence(tx)
-            for head in heads:
-                if await _head(tx, scope.digest, head.slot.digest) != head.digest:
-                    raise Conflict("memory changed while reading")
+            if complete:
+                # A new, more specific slot can change which of the old slots is applicable.
+                query = (
+                    sa.select(events.c.slot, events.c.digest)
+                    .where(events.c.scope == scope.digest)
+                    .order_by(events.c.slot, events.c.version)
+                )
+                current = {row.slot: row.digest for row in await tx.execute(query)}
+                if current != {head.slot.digest: head.digest for head in heads}:
+                    raise Conflict("scope changed while reading")
+            else:
+                for head in heads:
+                    if await _head(tx, scope.digest, head.slot.digest) != head.digest:
+                        raise Conflict("memory changed while reading")
             guard.check()
 
     async def erase(self, scope: Scope, slot: Slot, guard: Guard):
