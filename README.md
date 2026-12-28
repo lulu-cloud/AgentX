@@ -8,6 +8,16 @@ AgentX 是独立的智能体平台，首个应用是股票研究。它要能接�
 
 第五轮在 Phase 2 中增加[邻段、有限补读和历史证据选择](docs/READING.md)。[第五轮工程评审](docs/reviews/round-05.md)区分已提交结果、离线重验和仍保留的失败。运行 `uv run --locked --offline python tests/reading_walkthrough.py` 可以看到四段输入如何只产生一条证据。合成演示不会调用真实服务。
 
+## 第六轮 · 同一个研究问题如何继续
+
+**Evidence 第一版收尾，Phase 3A 已实现轻量研究档案。** 在仓库根目录使用 Python 3.12。首次运行 `uv sync --locked` 后试试下面的合成示例，退出即清理。
+
+```sh
+uv run --locked --offline python -m agentx.research demo
+```
+
+观察旧订单对盈利改善的判断从反对变成未知，旧问题如何解决或保留。最后一次重复提交复用原回执。[研究档案操作与源码](docs/RESEARCH.md)说明怎样按权限重读原版、比较两版、检查未提交的请求。真实验证和独立评审见[当前进度](docs/STATUS.md)。
+
 ## 两次研究如何共用一套证据
 
 在 AgentX 仓库根目录使用 Python 3.12 和 uv 0.11.32。安装锁定依赖后运行以下命令。默认 Fake Model 只读合成输入，使用临时 SQLite 内存库，不连接网络、Docker 或外部数据库。
@@ -24,7 +34,7 @@ uv run --locked --offline python -m agentx.evidence_demo --wrong-quote --trace
 
 - [跟着一次业务执行读源码](docs/EVIDENCE.md)包含输入、实际 Prompt、JSON Schema、失败修正、数据库和另获付费授权后才可使用的 HTTP 入口。
 - [DataX 四份合成样例回归](tests/test_datax_sample.py)使用固定提供方版本，单独验证旧价 20 与新指标输入 21。运行 `uv run --locked --offline pytest -q tests/test_datax_sample.py`，无需安装 DataX。
-- [持续研究与按需阅读](docs/adr/0007-continuous-research.md)是后续架构。当前没有实时接入、完整研究档案、监测、自动检索、Agent Runtime 或交易能力。
+- [持续研究与按需阅读](docs/adr/0007-continuous-research.md)是后续架构。第一版档案见 [ADR 0009](docs/adr/0009-research-state.md)。当前没有实时接入、监测、动态检索、Agent Runtime 或交易能力。
 
 ## 一次模拟研究的日志和 Trace
 
@@ -92,7 +102,7 @@ uv run --locked python scripts/test_mysql.py --confirm-local-docker
 
 针对 [P2-09](docs/reviews/phase-01.md)，脚本拒绝 Docker Context、Host、Config、证书路径和 TLS Verify 环境覆盖。只检查当前 Context 元数据，要求 default 和 unix:///var/run/docker.sock，拒绝末端软链接或非套接字。所有容器操作固定使用该端点。CI 在 GitHub 托管的一次性 Ubuntu 虚拟机上执行相同检查。自定义 Context 和 Docker Desktop 的链接端点可能被拒绝。
 
-通过检查后，脚本新建一次性 `mysql:8.4` 容器，使用随机密码和本机回环端口，不读取现有数据库目标。实际业务库升级到 0002。迁移账号另在空的 migration_trial 库验证升级、回退、再升级及拒绝非空回退。应用账号只能按表读取和追加四张证据表及 `scratch.probe`，不能操作迁移元数据、改写历史或执行 DDL。脚本结束时删除容器及匿名卷。缺少 Docker 或 MySQL 启动失败会报错。
+通过检查后，脚本新建一次性 `mysql:8.4` 容器，使用随机密码和本机回环端口，不读取现有数据库目标。实际业务库升级到 0003。迁移账号另在空的 migration_trial 库验证升级、回退、再升级及拒绝非空回退。应用账号只能按表读取和追加四张证据表、两张研究表及 `scratch.probe`，不能操作迁移元数据、改写历史或执行 DDL。脚本结束时删除容器及匿名卷。缺少 Docker 或 MySQL 启动失败会报错。
 
 ## 配置与事务
 
@@ -100,7 +110,7 @@ uv run --locked python scripts/test_mysql.py --confirm-local-docker
 
 [持久化模块](src/agentx/persistence.py) 中，`open_database(DatabaseSettings.from_env("app"))` 在异步上下文中提供 Session 工厂。每个并发任务单独使用 `async with sessions.begin()`，正常退出时提交，事务体抛错时回滚。**在事务外捕获超时和异常**，避免提交已失效的事务。先结束任务并归还 Session，再退出外层上下文关闭连接池。
 
-发送 COMMIT 后断连不能推断为回滚。Evidence 用原研究号和运行号核对业务回执，已有调用但结果未确认时停止，见 [ADR 0006](docs/adr/0006-evidence.md)。完整档案与 Runtime 恢复仍按 [P2-08](docs/reviews/phase-01.md) 在后续阶段验收。
+发送 COMMIT 后断连不能推断为回滚。Evidence 用原研究号和运行号核对业务回执，已有调用但结果未确认时停止，见 [ADR 0006](docs/adr/0006-evidence.md)。轻量档案的处理方式见[恢复示例](docs/RESEARCH.md)。完整 Runtime 恢复仍按 [P2-08](docs/reviews/phase-01.md) 在后续阶段验收。
 
 ## 从哪里继续
 

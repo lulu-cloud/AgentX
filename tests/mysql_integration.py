@@ -18,7 +18,8 @@ from agentx.llm import Attempt, FakeModel, ModelError, Reply, encode
 from agentx.observability import Observability
 from agentx.persistence import DatabaseSettings, open_database
 
-BUSINESS = ["evidence_assessments", "evidence_batches", "evidence_calls", "evidence_entries"]
+EVIDENCE = ["evidence_assessments", "evidence_batches", "evidence_calls", "evidence_entries"]
+BUSINESS = EVIDENCE + ["research_calls", "research_versions"]
 
 
 @pytest.fixture(scope="module")
@@ -42,7 +43,10 @@ async def schema(app):
         versions = (
             await session.scalars(text("SELECT version_num FROM alembic_version"))
         ).all()
-        assert tables == ["alembic_version"] + (BUSINESS if versions == ["0002"] else [])
+        expected = (
+            BUSINESS if versions == ["0003"] else EVIDENCE if versions == ["0002"] else []
+        )
+        assert tables == ["alembic_version"] + expected
         return versions
 
 
@@ -73,7 +77,9 @@ def migration_history(app):
     assert history == [None], "Migration test requires an empty database"
     for command, revision in [
         ("upgrade", "0001"),
+        ("upgrade", "0002"),
         ("upgrade", "head"),
+        ("downgrade", "0002"),
         ("downgrade", "0001"),
         ("downgrade", "base"),
         ("upgrade", "head"),
@@ -89,11 +95,20 @@ def migration_history(app):
 
 
 def test_migrations_from_empty_schema(migration_history):
-    assert migration_history == [None, ["0001"], ["0002"], ["0001"], [], ["0002"]]
+    assert migration_history == [
+        None,
+        ["0001"],
+        ["0002"],
+        ["0003"],
+        ["0002"],
+        ["0001"],
+        [],
+        ["0003"],
+    ]
 
 
 def test_migration_refuses_drop_even_if_only_a_call_intent_exists(app, migration_history):
-    assert migration_history[-1] == ["0002"]
+    assert migration_history[-1] == ["0003"]
     isolated, env = migration_trial(app)
 
     async def seed():
@@ -114,6 +129,32 @@ def test_migration_refuses_drop_even_if_only_a_call_intent_exists(app, migration
     )
     assert result.returncode and b"refusing to drop nonempty evidence tables" in result.stderr
     assert asyncio.run(schema(isolated)) == ["0002"]
+    subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        env=env,
+        check=True,
+        timeout=30,
+    )
+
+    async def preserve_evidence_and_seed_research():
+        async with open_database(isolated) as sessions, sessions.begin() as session:
+            assert await session.scalar(text("SELECT COUNT(*) FROM evidence_calls")) == 1
+            await session.execute(
+                text(
+                    "INSERT INTO research_calls (research,run,stage,payload) "
+                    "VALUES (1,1,'reserve','synthetic')"
+                )
+            )
+
+    asyncio.run(preserve_evidence_and_seed_research())
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", "downgrade", "0002"],
+        env=env,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode and b"refusing to drop nonempty research tables" in result.stderr
+    assert asyncio.run(schema(isolated)) == ["0003"]
 
 
 @pytest.mark.asyncio
@@ -127,7 +168,7 @@ async def test_invalid_login_is_rejected(app):
 
 @pytest.mark.asyncio
 async def test_app_cannot_migrate(app, migration_history):
-    assert migration_history[-1] == ["0002"]
+    assert migration_history[-1] == ["0003"]
     async with open_database(app) as sessions:
         async with sessions.begin() as session:
             assert (await session.scalars(text("SHOW TABLES"))).all() == BUSINESS
@@ -372,3 +413,72 @@ async def test_invalid_model_identity_keeps_only_verified_usage_and_previous_his
         cost = Attempt.model_validate_json(payload)
         assert cost.outcome == "response" and cost.response_model is None
         assert (cost.input_tokens, cost.output_tokens) == (37, 12)
+
+
+@pytest.mark.asyncio
+async def test_research_mysql_concurrent_reservations_and_reopen(app, research_race):
+    from agentx.research.demo import example_proposal
+    from agentx.research.service import Research
+
+    async with open_database(app) as sessions, Observability() as obs:
+        inputs = await research_race(sessions, obs)
+    async with open_database(app) as sessions, Observability() as obs:
+        state, duplicate = await Research(sessions, obs).update(
+            inputs, FakeModel(example_proposal)
+        )
+        assert duplicate and state.version == 1
+
+
+@pytest.mark.asyncio
+async def test_research_mysql_rollback_absence_and_lost_reply(app, research_failure):
+    await research_failure(lambda: open_database(app, pool_size=1, pool_timeout=1))
+
+
+@pytest.mark.asyncio
+async def test_research_mysql_second_period_single_connection_pool(app):
+    from agentx.research.demo import example_inputs, example_proposal
+    from agentx.research.service import Research
+
+    reader = example_reader()
+    reader.research = 63
+    first, both = example_inputs(reader), example_inputs(reader, second=True)
+    sent = []
+
+    class Inspect(FakeModel):
+        async def generate(self, request):
+            # If the caller held a transaction, the sole pool slot would time out here.
+            async with sessions.begin() as tx:
+                assert await tx.scalar(text("SELECT 1")) == 1
+            sent.append(request)
+            return await super().generate(request)
+
+    provider = Inspect(example_proposal)
+    async with Observability() as obs:
+        async with open_database(app, pool_size=1, pool_timeout=1) as sessions:
+            await EvidenceService(reader, Journal(sessions), fake(), obs).register(
+                first.reviews[0]
+            )
+            v1, _ = await Research(sessions, obs).update(first, provider)
+        async with open_database(app, pool_size=1, pool_timeout=1) as sessions:
+            await EvidenceService(reader, Journal(sessions), fake(), obs).register(
+                both.reviews[1]
+            )
+            v2, _ = await Research(sessions, obs).update(both, provider)
+            assert v2.previous_digest == v1.digest
+        async with open_database(app) as sessions:
+            service = Research(sessions, obs)
+            assert await service.update(both, provider) == (v2, True)
+            assert len(sent) == 2
+            assert (await service.read(first))[1] == (v1,)
+            assert (await service.read(both))[1] == (v1, v2)
+            async with sessions.begin() as tx:
+                for table, expected in [
+                    ("research_versions", 2),
+                    ("research_calls", 8),
+                    ("evidence_entries", 8),
+                    ("evidence_assessments", 20),
+                ]:
+                    assert (
+                        await tx.scalar(text(f"SELECT COUNT(*) FROM {table} WHERE research=63"))
+                        == expected
+                    )

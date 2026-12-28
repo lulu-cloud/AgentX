@@ -76,6 +76,8 @@ def run_tests(port: int, execute_sql: Callable[[str], None]) -> int:
         GRANT SELECT, INSERT ON agentx.evidence_entries TO 'ax_app'@'%';
         GRANT SELECT, INSERT ON agentx.evidence_assessments TO 'ax_app'@'%';
         GRANT SELECT, INSERT ON agentx.evidence_calls TO 'ax_app'@'%';
+        GRANT SELECT, INSERT ON agentx.research_versions TO 'ax_app'@'%';
+        GRANT SELECT, INSERT ON agentx.research_calls TO 'ax_app'@'%';
     """)
     env.update(
         AGENTX_TEST_PORT=str(port),

@@ -356,7 +356,14 @@ class CodexCLI:
         research: int,
         run: int,
         invocation: int,
+        slot_limit: int | None = None,
+        prior_calls: int = 0,
     ):
+        if slot_limit is not None:
+            if type(slot_limit) is not int or not 1 <= slot_limit <= self.slot_limit:
+                raise ModelError("configuration")
+            self.slot_limit = slot_limit
+        self._prior_calls = prior_calls
         if (
             not executable.is_absolute()
             or not executable.is_file()
@@ -377,7 +384,7 @@ class CodexCLI:
         started = time.monotonic_ns()
         diagnostic = dict(
             **self.identifiers,
-            call_id=len(self.slots),
+            call_id=self._prior_calls + len(self.slots),
             requested_model=self.model,
             started_at=datetime.now(UTC).isoformat(),
             outcome="transport",

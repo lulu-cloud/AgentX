@@ -181,7 +181,16 @@ type Record = Callable[[Attempt], Awaitable[None]]
 class Session:
     """One bounded study invocation. No I/O on construction, no cross-run shared budget."""
 
-    def __init__(self, provider: Provider, obs: Observability, limits: Limits, record: Record):
+    def __init__(
+        self,
+        provider: Provider,
+        obs: Observability,
+        limits: Limits,
+        record: Record,
+        *,
+        prior_calls: int = 0,
+    ):
+        self._prior_calls = prior_calls
         self.provider = provider
         self.obs = obs
         self.limits = limits
@@ -200,7 +209,7 @@ class Session:
     ) -> T:
         """check returns a trusted correction instruction or None. No output is echoed."""
         feedback = ""
-        previous = None
+        previous = self._prior_calls or None
         for _ in range(self.limits.max_attempts):
             request = Request(
                 prompt.name,
@@ -222,7 +231,7 @@ class Session:
             self._calls += 1
             self.remaining -= reserved
             attempt = Attempt(
-                call_id=self._calls,
+                call_id=self._prior_calls + self._calls,
                 retry_of=previous,
                 provider=self.provider.name,
                 requested_model=self.provider.model,

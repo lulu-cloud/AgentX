@@ -132,17 +132,17 @@ class Journal:
         except sa.exc.IntegrityError:
             raise Conflict("concurrent revision or duplicate key") from None
 
-    async def history(self, scope: Scope) -> History:
+    async def history(
+        self, scope: Scope, *, by_revision: tuple[tuple[Review, Scope], ...] | None = None
+    ) -> History:
         """Fail closed on a missing dependency, including a previously authorized excerpt."""
         result = []
         async with self._transaction() as tx:
-            rows = (
-                await tx.execute(
-                    db.batches.select()
-                    .where(db.batches.c.research == scope.research)
-                    .order_by(db.batches.c.revision)
-                )
-            ).all()
+            query = db.batches.select().where(db.batches.c.research == scope.research)
+            if by_revision is not None:
+                # Reopen a bounded prefix under each batch's own original permission.
+                query = query.where(db.batches.c.revision <= len(by_revision))
+            rows = (await tx.execute(query.order_by(db.batches.c.revision))).all()
             visible = {}
             for revision, row in enumerate(rows, 1):
                 receipt = _restore(Receipt, row.payload)
@@ -156,7 +156,17 @@ class Journal:
                 ):
                     raise Rejected("inconsistent receipt")
                 if req.as_of <= scope.as_of:
-                    visible[row.run] = (receipt, row.digest)
+                    grant = scope
+                    if by_revision is not None:
+                        approved, grant = by_revision[revision - 1]
+                        if (
+                            approved != req
+                            or grant.research != req.research
+                            or grant.purpose != req.purpose
+                            or grant.as_of != req.as_of
+                        ):
+                            raise Rejected("wrong batch scope")
+                    visible[row.run] = (receipt, row.digest, grant)
             # Never deserialize out-of-scope model payloads, including future attempts.
             if not visible:
                 return History(())
@@ -174,7 +184,7 @@ class Journal:
                 for row in (await tx.execute(query)).all():
                     parts[row.run, cls].append(_restore(cls, row.payload))
         # Reads are deliberately for a short case history, not an unbounded retrieval service.
-        for run, (receipt, digest) in visible.items():
+        for run, (receipt, digest, grant) in visible.items():
             batch = Batch(
                 receipt=receipt,
                 entries=tuple(sorted(parts[run, Evidence], key=lambda e: e.source.ref)),
@@ -189,7 +199,7 @@ class Journal:
             if _digest(batch) != digest:
                 raise Rejected("incomplete history")
             for pin in receipt.pins:
-                scope.verify(pin)
+                grant.verify(pin)
             result.append(batch)
         return History(tuple(result))
 
