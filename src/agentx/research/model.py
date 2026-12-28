@@ -49,6 +49,20 @@ class Proposal(Frozen):
     conditions: Annotated[tuple[Text, ...], Field(min_length=1, max_length=8)]
 
 
+class ProgramProposal(Proposal):
+    """Issued by the exact Context whose local assessment ids a program used."""
+
+    context_digest: Key
+
+    @property
+    def request_digest(self) -> str:
+        return "program:" + fingerprint(self.model_dump(mode="json"))
+
+    @property
+    def suggestion(self) -> Proposal:
+        return Proposal.model_validate(self.model_dump(exclude={"context_digest"}))
+
+
 UPDATE = Prompt(
     "update_research",
     "research.v1",

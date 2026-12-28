@@ -12,7 +12,7 @@ from agentx.evidence.store import Conflict, Journal, _digest
 from agentx.llm import Attempt, Limits, Provider, Session, fingerprint
 from agentx.observability import Observability
 from agentx.research.context import Context, Inputs
-from agentx.research.model import UPDATE, Proposal, Snapshot
+from agentx.research.model import UPDATE, ProgramProposal, Proposal, Snapshot
 from agentx.research.reduce import apply
 from agentx.research.schema_v1 import calls, versions
 
@@ -76,6 +76,11 @@ class Research:
                     states[-1] if states else None,
                 )
                 proposal = Proposal.model_validate_json(ready)
+                if (
+                    state.request_digest.startswith("program:")
+                    and ctx.bind(proposal).request_digest != state.request_digest
+                ):
+                    raise Rejected("program receipt mismatch")
                 if apply(ctx, proposal, state.request_digest, state.updated_at) != state:
                     raise Rejected("research history mismatch")
                 states.append(state)
@@ -144,12 +149,16 @@ class Research:
     async def update(
         self,
         inputs: Inputs,
-        source: Provider | Proposal,
+        source: Provider | ProgramProposal,
         *,
         attempt: int = 1,
         confirmed_rollback: bool = False,
     ) -> tuple[Snapshot, bool]:
         """A duplicate returns the original receipt. Absence after reserve never means retry."""
+        if type(confirmed_rollback) is not bool:
+            raise Rejected("rollback confirmation must be boolean")
+        if isinstance(source, Proposal) and not isinstance(source, ProgramProposal):
+            raise Rejected("program proposal requires context binding")
         rid, run = inputs.dossier.research, inputs.reviews[-1].run
         with self.obs.span("research.update", research_id=rid, run_id=run):
             history, states = await self.read(inputs)
@@ -157,21 +166,21 @@ class Research:
             if len(states) < expected or type(attempt) is not int or not 1 <= attempt <= 8:
                 raise Conflict("missing predecessor or invalid attempt")
             ctx = Context(inputs.dossier, history, states[expected - 1] if expected else None)
-            program = isinstance(source, Proposal)
-            origin = (
-                ["program", Proposal.model_validate(source).model_dump(mode="json")]
-                if program
-                else ["model", source.name, source.model, UPDATE.identity, LIMITS.model_dump()]
-            )
-            key = fingerprint(
-                [
-                    inputs.dossier.model_dump(mode="json"),
-                    ctx.batch_digest,
-                    fingerprint(ctx.data()),
-                    ctx.previous.digest if ctx.previous else None,
-                    origin,
+            program = isinstance(source, ProgramProposal)
+            if program:
+                source = ProgramProposal.model_validate(source)
+                if source.context_digest != fingerprint(ctx.request_context()):
+                    raise Rejected("program context mismatch")
+                key = source.request_digest
+            else:
+                origin = [
+                    "model",
+                    source.name,
+                    source.model,
+                    UPDATE.identity,
+                    LIMITS.model_dump(),
                 ]
-            )
+                key = fingerprint([*ctx.request_context(), origin])
             if len(states) > expected:
                 if states[-1].request_digest != key:
                     raise Conflict("key reused with different content")
@@ -189,10 +198,14 @@ class Research:
                 if "ready" not in stages:
                     raise Conflict("no verified proposal to recover")
                 proposal = Proposal.model_validate_json(stages["ready"])
+                if program and (
+                    proposal != source.suggestion or ctx.bind(proposal).request_digest != key
+                ):
+                    raise Conflict("prepared program proposal changed")
             elif program:
                 if stages:
                     raise Conflict("reconcile original request before retry")
-                proposal = source
+                proposal = source.suggestion
                 apply(ctx, proposal, key, datetime.now(UTC))
                 await self._record(ctx, {"reserve": key, "ready": proposal.model_dump_json()})
             else:

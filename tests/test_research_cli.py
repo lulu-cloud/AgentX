@@ -12,6 +12,7 @@ from agentx.evidence.store import Journal
 from agentx.llm import ModelError, encode
 from agentx.research.__main__ import arguments, execute, run
 from agentx.research.demo import disposable
+from agentx.research.report import chinese
 from agentx.study.experiment import execute as seed
 from agentx.study.materials import PackageReader
 
@@ -112,11 +113,19 @@ async def test_mock_study_to_state_reopen_history_and_diff(tmp_path, monkeypatch
     async with disposable(url) as sessions:
         old = arguments(["show", *args, "--version", "1"])
         assert (await execute(old, sessions))["digest"] == first["digest"]
-        assert (await execute(arguments(["diff", *args]), sessions))["previous"] == first[
-            "state"
-        ]
+        diff = await execute(arguments(["diff", *args]), sessions)
+        assert diff["previous"] == first["state"]
+        assert diff["previous_reconstruction"] == first["reconstruction"]
+        assert diff["reconstruction"] == second["reconstruction"]
         history = await execute(arguments(["history", *args]), sessions)
         assert history["history"] == [first["state"], second["state"]]
+        assert history["reconstructions"] == [first["reconstruction"], second["reconstruction"]]
+        for row in (first, second):
+            assert row["reconstruction"]["retrospective_only"] is True
+            for text in (chinese(history), chinese(diff)):
+                assert text.count("事后重建") == 2
+                assert row["state"]["as_of"] in text
+                assert row["reconstruction"]["cutoff"] in text
         plan_data["topic"] = "未获准替换的问题"
         next_plan.write_text(encode(plan_data))
         with pytest.raises(Rejected):

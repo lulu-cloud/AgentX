@@ -2,7 +2,7 @@
 
 from agentx.evidence.materials import Rejected
 from agentx.evidence.records import History
-from agentx.research.context import Context
+from agentx.research.context import Context, events
 from agentx.research.model import Snapshot
 
 _STATUS = dict(
@@ -25,8 +25,19 @@ def report(history: History, states: tuple[Snapshot, ...], mode: str, duplicate=
         or (mode == "diff" and len(states) < 2)
     ):
         raise Rejected("version unavailable")
+    requests = [b.receipt.request for b in history.batches]
+    windows = [
+        {"retrospective_only": True, **r.reconstruction.model_dump(mode="json")}
+        if r.reconstruction
+        else None
+        for r in requests
+    ]
     if mode == "history":
-        return dict(history=[s.model_dump(mode="json") for s in states])
+        return dict(
+            history=[s.model_dump(mode="json") for s in states],
+            reconstructions=windows,
+            events=[events(r) for r in requests],
+        )
     current = states[-1]
     prior = states[-2] if len(states) > 1 else None
     ctx = Context(current.dossier, history, prior)
@@ -46,13 +57,14 @@ def report(history: History, states: tuple[Snapshot, ...], mode: str, duplicate=
                 **a.model_dump(mode="json"),
             )
         )
-    window = ctx.review.reconstruction
     return dict(
         duplicate=duplicate,
         state=current.model_dump(mode="json"),
         digest=current.digest,
         previous=prior.model_dump(mode="json") if prior and mode == "diff" else None,
-        reconstruction=window.model_dump(mode="json") if window else None,
+        reconstruction=windows[-1],
+        previous_reconstruction=windows[-2] if prior and mode == "diff" else None,
+        events=events(ctx.review),
         assessments=rows,
         sources={
             key: e.source.model_dump(
@@ -79,25 +91,45 @@ def report(history: History, states: tuple[Snapshot, ...], mode: str, duplicate=
     )
 
 
+def _time(state: dict, window: dict | None) -> str:
+    label = f"事后重建 · 问题截止 {window['cutoff']} · " if window else ""
+    return f"{label}材料可见时点 {state['as_of']}"
+
+
+def _event_lines(records: list[dict]) -> list[str]:
+    return [
+        f"证据事件　{e['target']} · {e['action']}"
+        + (f" · 关联 {e['related']}" if e["related"] else "")
+        for e in records
+    ]
+
+
 def chinese(data: dict) -> str:
     if "history" in data:
-        return "\n".join(
-            f"v{s['version']} · 运行 {s['run']} · {s['updated_at']} · "
-            f"{_ACTION[s['decision']]}　{s['view']}"
-            for s in data["history"]
-        )
+        lines = []
+        for state, window, changes in zip(
+            data["history"], data["reconstructions"], data["events"], strict=True
+        ):
+            lines += [
+                f"v{state['version']} · 运行 {state['run']} · 归档 {state['updated_at']} · "
+                f"{_ACTION[state['decision']]}　{state['view']}",
+                _time(state, window),
+                *_event_lines(changes),
+            ]
+        return "\n".join(lines)
     state, prior = data["state"], data["previous"]
     case = state["dossier"]
     lines = [
         f"{'、'.join(case['subjects'])} · 研究档案 v{state['version']}",
         f"{case['topic']}　研究 {case['research']} · 运行 {state['run']}",
     ]
-    if window := data["reconstruction"]:
-        lines.append(f"事后重建 · 问题截止 {window['cutoff']} · 材料可见时点 {state['as_of']}")
+    lines.append(_time(state, data["reconstruction"]))
+    lines.extend(_event_lines(data["events"]))
     if data["duplicate"]:
         lines.append("重复请求 · 复用原回执，未再次调用模型或写入版本")
     if prior:
         lines.append(f"上次观点 v{prior['version']}　{prior['view']}")
+        lines.append(_time(prior, data["previous_reconstruction"]))
     lines += [
         f"当前观点 · {_ACTION[state['decision']]}　{state['view']}",
         f"判断理由　{state['reason']}",

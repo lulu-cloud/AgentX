@@ -6,7 +6,16 @@ from agentx.evidence.materials import Reader, Rejected, Scope
 from agentx.evidence.records import Assessment, History, Review
 from agentx.evidence.service import _check_window
 from agentx.evidence.store import Journal, _digest
-from agentx.research.model import Citation, Dossier, Snapshot
+from agentx.llm import fingerprint
+from agentx.research.model import Citation, Dossier, ProgramProposal, Proposal, Snapshot
+
+
+def events(review: Review) -> list[dict]:
+    # Only the already authorized identities and action, never a free-form reason.
+    return [
+        e.model_dump(mode="json", include={"target", "action", "related"})
+        for e in review.events
+    ]
 
 
 @dataclass(frozen=True)
@@ -61,6 +70,10 @@ class Inputs:
                 _check_window(receipt.request, source)
             if any(entry.source.pin() not in receipt.pins for entry in batch.entries):
                 raise Rejected("unpinned evidence")
+            pins = {pin.ref for pin in receipt.pins}
+            for event in receipt.request.events:
+                if event.target not in pins or (event.related and event.related not in pins):
+                    raise Rejected("unpinned event reference")
 
 
 class Context:
@@ -143,6 +156,22 @@ class Context:
             )
         return tuple(result)
 
+    def request_context(self) -> list:
+        # data includes the exact alias → evidence, hypothesis and assessment version mapping.
+        return [
+            self.dossier.model_dump(mode="json"),
+            self.batch_digest,
+            fingerprint(self.data()),
+            self.previous.digest if self.previous else None,
+        ]
+
+    def bind(self, proposal: Proposal) -> ProgramProposal:
+        if type(proposal) is not Proposal:
+            raise Rejected("expected an unbound suggestion")
+        return ProgramProposal(
+            context_digest=fingerprint(self.request_context()), **proposal.model_dump()
+        )
+
     def data(self) -> dict:
         old = self.previous
         window = self.review.reconstruction
@@ -172,6 +201,7 @@ class Context:
             else None,
             added=self.added,
             reassessed=self.reassessed,
+            **({"events": events(self.review)} if self.review.events else {}),
             evidence=[
                 dict(
                     id=ref,
