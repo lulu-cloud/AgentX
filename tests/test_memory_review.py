@@ -40,8 +40,8 @@ async def study():
         await registry.register(initial.reviews[0])
         await app.update(initial, FakeModel(example_proposal))
 
-        def bind(inputs):
-            sources = Sources(CASE, app, studies=(inputs,))
+        def bind(inputs, *, notes=(), adapter=Sources):
+            sources = adapter(CASE, app, studies=(inputs,), notes=notes)
             return Memory(SQLStore(sessions), sources, obs, OWNER), sources
 
         yield bind, initial, reader, registry, app
@@ -69,10 +69,20 @@ async def test_historical_experience_has_explicit_recovery():
 
 
 @pytest.mark.parametrize("action", ["propose", "extract"])
-async def test_retrospective_source_cannot_become_identity(action):
+@pytest.mark.parametrize(
+    "kind,key,retrospective",
+    [
+        ("research", "7", True),
+        ("hypothesis", "7:H2", True),
+        ("research", "7", False),
+        ("hypothesis", "7:H2", False),
+        ("factual", "7:inventory", False),
+    ],
+)
+async def test_business_source_cannot_become_identity(action, kind, key, retrospective):
     async with study() as (bind, first, *_):
         memory, sources = bind(first)
-        ref = await sources.pin("hypothesis", "7:H2", 1, retrospective=True)
+        ref = await sources.pin(kind, key, 1, retrospective=retrospective)
         sent = []
 
         def answer(req):
@@ -183,7 +193,8 @@ async def test_same_revision_cannot_rewrite_confirmed_declaration():
                     await memory.write(cmd)
 
 
-async def test_owner_can_replace_invalid_protected_lesson_but_not_publish_unreviewed():
+@pytest.mark.parametrize("action", ["invalidate", "archive"])
+async def test_owner_can_replace_retired_protected_lesson_but_not_publish_unreviewed(action):
     from agentx.memory_demo import NOTES, REVISION
 
     async with disposable() as sessions, Observability(stream=StringIO()) as obs:
@@ -194,12 +205,15 @@ async def test_owner_can_replace_invalid_protected_lesson_but_not_publish_unrevi
         pin = await sources.pin("note", "guide", 1)
         await memory.write(command("propose", content=LESSON, refs=(pin,)))
         await memory.write(command("approve", 1, protect=True))
-        await memory.write(command("invalidate", 2))
-        edit = command("propose", 3, content=REVISION, refs=(pin,))
+        await memory.write(command(action, 2))
+        assert not (await memory.recall(STUDY)).hits
+        fresh = await sources.pin("note", "index", 1)
+        sources.revoked.add("guide")
+        edit = command("propose", 3, content=REVISION, refs=(fresh,))
         with pytest.raises(PermissionError):
             await reviewer.write(edit)
         with pytest.raises(Conflict):
-            await memory.write(command("extract", 3, refs=(pin,)), FakeModel(scripted))
+            await memory.write(command("extract", 3, refs=(fresh,)), FakeModel(scripted))
         proposal = await memory.write(edit)
         assert proposal.event.status == "pending" and proposal.event.protected
         assert not (await memory.recall(STUDY)).hits
@@ -207,6 +221,7 @@ async def test_owner_can_replace_invalid_protected_lesson_but_not_publish_unrevi
             await reviewer.write(command("approve", 4))
         confirmed = await memory.write(command("approve", 4))
         assert confirmed.event.protected and confirmed.event.content == REVISION
+        assert (await memory.recall(STUDY)).hits[0].refs == (fresh,)
 
 
 async def test_exclude_by_metadata_then_verify_only_relevant_sources():
@@ -258,3 +273,45 @@ async def test_current_preference_added_while_reading_rejects_outdated_snapshot(
         with pytest.raises(Conflict):
             await query.recall(STUDY)
         assert (await writer.recall(STUDY)).hits[0].slot == scoped
+
+
+async def test_historical_specific_preference_does_not_release_global_preference():
+    class Legacy(Sources):
+        # An external authority may allow this purpose and later mark the basis historical.
+        async def resolve(self, *args, **kwargs):
+            return replace(await super().resolve(*args, **kwargs), allowed_kinds=None)
+
+    async with study() as (bind, first, reader, registry, app):
+        general = Note(
+            key="general", version=1, kind="declaration", share=True, text="一般简答"
+        )
+        specific = STYLE.model_copy(update={"scene": "研究"})
+        query = Query(scene="研究")
+        old, sources = bind(first, notes=(general,), adapter=Legacy)
+        declaration = await sources.pin("note", general.key, 1)
+        basis = await sources.pin("research", "7", 1)
+        await old.write(command("declare", slot=STYLE, refs=(declaration,)))
+        await old.write(
+            command(
+                "propose",
+                slot=specific,
+                refs=(basis,),
+                content=LESSON.model_copy(update={"text": "研究时详述"}),
+            )
+        )
+        await old.write(command("approve", 1, slot=specific))
+        assert (await old.recall(query, share=True)).hits[0].slot == specific
+        both = example_inputs(reader, second=True)
+        await registry.register(both.reviews[-1])
+        await app.update(both, FakeModel(example_proposal))
+        assert not (await old.recall(query, share=True)).hits
+        current, _ = bind(both, notes=(general,), adapter=Legacy)
+        result = await current.recall(query, share=True)
+        assert "source_history" in {e.reason for e in result.excluded}
+        assert not result.hits and all(e.slot is None for e in result.excluded)
+        assert not (await current.recall(query)).hits
+        assert (await current.recall(Query(scene="聊天"), share=True)).hits[0].slot == STYLE
+        strict, _ = bind(both, notes=(general,))
+        assert not (await strict.recall(query, share=True)).hits
+        with pytest.raises(PermissionError):
+            await strict.history(specific)

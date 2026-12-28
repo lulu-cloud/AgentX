@@ -290,5 +290,7 @@ class Sources:
             lock,
             subjects=subjects,
             replaces=replaces,
-            allowed_kinds=("experience",) if kind.startswith("review-") else None,
+            allowed_kinds=("experience",)
+            if kind.startswith("review-")
+            else (kind, "experience"),
         )

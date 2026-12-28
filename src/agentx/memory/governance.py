@@ -132,7 +132,7 @@ def check_command(access: Access, cmd: Command, prior: Event | None):
                 owner
                 and action == "propose"
                 and kind == "experience"
-                and prior.status in {"invalid", "rejected"}
+                and prior.status in {"invalid", "rejected", "archived"}
             )
         ):
             raise Conflict("resolve the protected version first")

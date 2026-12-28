@@ -172,27 +172,29 @@ class Memory:
                     # Structural exclusions never return identifiers. Avoid loading
                     # irrelevant source text solely to report that it was excluded.
                     reason = outside(event, query, at, now)
+                visible_slot = None
                 if not reason:
                     try:
                         guard = await self._guard(slot, event.refs, share=share)
                     except PermissionError:
                         reason = "denied"
-                if reason:
-                    # Excluded exceptions that apply at either endpoint must not
-                    # enable an incompatible broader preference.
-                    if slot.kind == "identity" and (
-                        (event and not outside(event, query, at, at))
-                        or (not query.historical and not outside(head, query, now, now))
-                    ):
-                        hidden[slot.topic] = max(specificity(slot), hidden.get(slot.topic, -1))
-                    excluded.append(Excluded(reason=reason))
-                    continue
-                entry = rank(event, guard, query, at, now)
-                if isinstance(entry, str):
-                    excluded.append(Excluded(reason=entry, slot=slot))
-                else:
-                    candidates.append(entry)
-                proofs.extend(guard.proofs)
+                    else:
+                        proofs.extend(guard.proofs)
+                        entry = rank(event, guard, query, at, now)
+                        if not isinstance(entry, str):
+                            candidates.append(entry)
+                            continue
+                        reason = entry
+                        if slot.kind != "identity":
+                            visible_slot = slot
+                # Even an authorized source can be historical. All excluded
+                # exceptions applicable at either endpoint block broader preferences.
+                if slot.kind == "identity" and (
+                    (event and not outside(event, query, at, at))
+                    or (not query.historical and not outside(head, query, now, now))
+                ):
+                    hidden[slot.topic] = max(specificity(slot), hidden.get(slot.topic, -1))
+                excluded.append(Excluded(reason=reason, slot=visible_slot))
             with self._obs.span("memory.trim"):
                 hits, context, size = trim(candidates, excluded, query, hidden)
             guard = Guard(self._authorize, tuple(proofs))
