@@ -1,6 +1,10 @@
 # AgentX 当前进度 · 2026-12-28
 
-**第七轮 Phase 4 首审问题已关闭，复审新增问题已完成开发修复，等待再审。** 负责人已验收第六轮，明确授权提前使用模型做最小提炼、语义比较和遗忘评估。交付边界见 [ADR 0010](adr/0010-memory.md) 和[记忆实操](MEMORY.md)。
+**第七轮 Phase 4 运行版通过独立工程复审，等待负责人验收。** [工程评审与真实实验归档](reviews/round-07.md)记录各提交的验证结果、故障修复和真实实验限制。交付边界见 [ADR 0010](adr/0010-memory.md) 和[记忆实操](MEMORY.md)。
+
+- [运行版 c881ba8b281c5f82e9eeeae20dcfa8da50841cee](https://github.com/lulu-cloud/AgentX/commit/c881ba8b281c5f82e9eeeae20dcfa8da50841cee) 关闭 8 项问题，协调方复验和 [GitHub Actions](https://github.com/lulu-cloud/AgentX/actions/runs/52335028558) 各通过 725 项离线和 26 项 MySQL 测试。
+- 16 次真实模型名额已用完，业务审核均为模拟。三组对照确认经验送达，未证实模型采用或回答改善。去掉显式主题的 3 题中仅 1 题完整集合正确。未启动 Phase 5。
+- 下文保留开发、首审与修复各时点的记录。纯文档归档自身的评审与 CI 由协调方另核。
 
 ## 第七轮开发记录
 
