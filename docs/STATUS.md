@@ -1,8 +1,14 @@
 # AgentX 当前进度 · 2026-12-28
 
-**第六轮授权止于 Phase 3A。** 负责人已阅读第五轮成果，指定方案 C。Evidence 第一版完成，继续保留[第四轮](reviews/phase-02-study.md)和[第五轮](reviews/round-05.md)真实失败与回归。九次补读没有新增材料，后续改进见[路线图](ROADMAP.md)。本轮仅协调方可使用获准历史原件、隔离 MySQL 和本机 Codex，所有新增真实调用共限八次，含重试。
+**第六轮工程验证通过，等待负责人决定后续顺序。** Phase 2 Evidence 第一版完成。Phase 3A 按方案 C 实现轻量档案。[第六轮评审与实测归档](reviews/round-06.md)区分独立评审、协调方隔离 MySQL 验证、真实生成和展示修正。
 
-## 第六轮开发与待验收
+- [7b6281b83f8eed5e4d94393bfff5cea68616f179](https://github.com/lulu-cloud/AgentX/commit/7b6281b83f8eed5e4d94393bfff5cea68616f179) 完成两次真实提案，无重试。重投 v2 复用回执，六表不变。实验属于事后重建。
+- [da52ba4c50564999203be704fe9586c66c638175](https://github.com/lulu-cloud/AgentX/commit/da52ba4c50564999203be704fe9586c66c638175) 澄清提案移出待查清单的含义，已通过独立复审。641 项离线和 20 项隔离 MySQL 验证通过。复合问题只答了部分内容，仍需人工复核。真实记录未重分类。
+- [第四轮](reviews/phase-02-study.md)和[第五轮](reviews/round-05.md)失败与回归继续保留。九次补读未获新增材料。后续工作见[路线图](ROADMAP.md)，本轮未授权启动。
+
+## 第六轮开发记录
+
+以下按当时的开发进度保留自测与待验事项，最终结果见[第六轮评审归档](reviews/round-06.md)。
 
 - 基线 [020b0f5bdab8886fdee4793ebe9bdcca01e02871](https://github.com/lulu-cloud/AgentX/commit/020b0f5bdab8886fdee4793ebe9bdcca01e02871)。[操作与源码](RESEARCH.md)和 [ADR 0009](adr/0009-research-state.md)说明课题、假设、原问题和评估记录如何跨批次延续。新增 Alembic 0003、两张追加表和一个本机命令入口。依赖不变。未改已发布迁移。
 - 开发自测通过锁定依赖、Ruff、637 项离线测试、合成档案演示。协调方在提交前副本以隔离 MySQL 8.4.13 预验 20 项通过。最终提交的独立评审、隔离库复验、真实模型与 GitHub Actions 均由协调方另核，本条不作通过结论。
@@ -20,7 +26,7 @@
 
 修复后开发自测通过 641 项离线测试与 Ruff。对照首版归档，合成无事件输入摘要与提示词身份未变。协调方已确认 [7b6281b83f8eed5e4d94393bfff5cea68616f179](https://github.com/lulu-cloud/AgentX/commit/7b6281b83f8eed5e4d94393bfff5cea68616f179) 通过独立复审。
 
-### 第六轮实测后的展示修正，待独立复核
+### 第六轮实测后的展示修正
 
 真实模型将一道复合问题移出待查清单，解释中仍保留部分疑点。“本次解决”容易让读者误以为整道题已经人工核实。中文展示改为提示读者对照原题和解释核对是否答全，保留原始判断、引用和记录分类。
 
