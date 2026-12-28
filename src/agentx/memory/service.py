@@ -1,0 +1,310 @@
+"""One controlled write path, fresh authorization on every outward path."""
+
+from collections.abc import Callable
+from datetime import UTC, datetime
+from time import monotonic_ns
+
+from agentx.llm import Attempt, Provider, Session, fingerprint
+from agentx.memory.governance import (
+    LIMITS,
+    PROMPTS,
+    check_command,
+    decide,
+    dependencies,
+    payload,
+    validate,
+)
+from agentx.memory.model import (
+    Access,
+    Authority,
+    Call,
+    Command,
+    Conflict,
+    Event,
+    Guard,
+    Ref,
+    Result,
+    Slot,
+    Store,
+)
+from agentx.memory.retrieval import Excluded, Query, Recall, outside, rank, specificity, trim
+from agentx.observability import Observability
+
+
+def _now():
+    return datetime.now(UTC)
+
+
+class Memory:
+    def __init__(
+        self,
+        store: Store,
+        authority: Authority,
+        obs: Observability,
+        access: Access,
+        *,
+        clock: Callable[[], datetime] = _now,
+    ):
+        self._store, self._authority, self._obs = store, authority, obs
+        self._access = Access.model_validate(access)
+        self._scope = self._access.scope
+        self._clock = clock
+
+    def _authorize(self):
+        self._authority.authorize(self._access)
+
+    def _audit(self):
+        self._authorize()
+        if self._access.role not in {"reviewer", "owner"}:
+            raise PermissionError("review rights required")
+
+    async def _guard(self, refs: tuple[Ref, ...], *, share=False) -> Guard:
+        with self._obs.span("memory.authorize"):
+            self._authorize()
+            if type(share) is not bool or (share and not self._access.model):
+                raise PermissionError("external sharing denied")
+            proofs = []
+            for ref in dict.fromkeys(refs):
+                proof = await self._authority.resolve(self._access, ref, share=share)
+                if proof.ref != ref:
+                    raise PermissionError("different source")
+                proofs.append(proof)
+            guard = Guard(self._authorize, tuple(proofs))
+            guard.check()
+            return guard
+
+    async def history(self, slot: Slot) -> tuple[Event, ...]:
+        with self._obs.span("memory.audit"):
+            self._audit()
+            events = await self._store.events(self._scope, Slot.model_validate(slot))
+            guard = await self._guard(
+                tuple(r for event in events for r in event.inputs + event.refs)
+            )
+            await self._store.verify(self._scope, events[-1:], guard)
+            guard.check()
+            return events
+
+    async def call(self, key: str) -> tuple[Call, ...]:
+        with self._obs.span("memory.audit"):
+            self._audit()
+            calls = await self._store.calls(self._scope, key)
+            guard = await self._guard(tuple(r for c in calls for r in c.refs))
+            await self._store.verify(self._scope, (), guard)
+            if calls != await self._store.calls(self._scope, key):
+                raise Conflict("call changed during review")
+            guard.check()
+            return calls
+
+    async def pending(self) -> tuple[Event, ...]:
+        with self._obs.span("memory.audit"):
+            self._audit()
+            events = await self._store.events(self._scope)
+            selected, proofs = [], []
+            for event in {e.slot: e for e in events}.values():
+                if event.status in {"pending", "conflict"}:
+                    try:
+                        guard = await self._guard(event.inputs + event.refs)
+                    except PermissionError:
+                        continue
+                    if all(p.current for p in guard.proofs):
+                        proofs.extend(guard.proofs)
+                        selected.append(event)
+            guard = Guard(self._authorize, tuple(proofs))
+            await self._store.verify(self._scope, tuple(selected), guard)
+            guard.check()
+            return tuple(selected)
+
+    async def erase(self, slot: Slot, *, confirmed: bool):
+        """Dedicated retention credentials. No body is needed to purge."""
+        with self._obs.span("memory.erase"):
+            self._authorize()
+            if confirmed is not True or self._access.role != "owner":
+                raise PermissionError("confirmed owner action required")
+            await self._store.erase(
+                self._scope, Slot.model_validate(slot), Guard(self._authorize)
+            )
+
+    async def recall(self, query: Query, *, share: bool = False) -> Recall:
+        with self._obs.span("memory.recall"):
+            started = monotonic_ns()
+            query = Query.model_validate(query)
+            self._authorize()
+            if query.historical:
+                self._audit()
+            if type(share) is not bool or (
+                share and (not self._access.model or query.historical)
+            ):
+                raise PermissionError("sharing unavailable")
+            now = self._clock()
+            at = query.as_of or now
+            if at > now:
+                raise ValueError("future query")
+            events = await self._store.events(self._scope)
+            # Build only a request-local index. Never fall back to a superseded version.
+            heads = {e.slot: e for e in events}
+            snapshot = {e.slot: e for e in events if e.at <= at}
+            candidates, excluded, proofs, verified = [], [], [], []
+            hidden = {}
+            for slot, head in heads.items():
+                event = snapshot.get(slot)
+                if not event or (event != head and not query.historical):
+                    excluded.append(Excluded(reason="superseded" if event else "future"))
+                    continue
+                try:
+                    guard = await self._guard(event.refs, share=share)
+                except PermissionError:
+                    # A non-shareable exception must not silently enable a broader rule.
+                    if slot.kind == "identity" and not outside(event, query, at, now):
+                        hidden[slot.topic] = max(specificity(slot), hidden.get(slot.topic, -1))
+                    excluded.append(Excluded(reason="denied"))
+                    continue
+                entry = rank(event, guard, query, at, now)
+                if isinstance(entry, str):
+                    visible = event.status == "active" or self._access.role in {
+                        "owner",
+                        "reviewer",
+                    }
+                    excluded.append(Excluded(reason=entry, slot=slot if visible else None))
+                else:
+                    candidates.append(entry)
+                proofs.extend(guard.proofs)
+                verified.append(head)
+            with self._obs.span("memory.trim"):
+                hits, context, size = trim(candidates, excluded, query, hidden)
+            guard = Guard(self._authorize, tuple(proofs))
+            await self._store.verify(self._scope, tuple(verified), guard)
+            guard.check()
+            return Recall(
+                hits=hits,
+                excluded=tuple(excluded),
+                context=context,
+                bytes=size,
+                elapsed_ms=(monotonic_ns() - started) / 1e6,
+            )
+
+    async def write(
+        self,
+        command: Command,
+        provider: Provider | None = None,
+        *,
+        confirmed_rollback: bool = False,
+    ) -> Result:
+        with self._obs.span("memory.write"):
+            self._authorize()
+            cmd = Command.model_validate(command)
+            prompt = PROMPTS.get(cmd.action)
+            if bool(prompt) != (provider is not None) or type(confirmed_rollback) is not bool:
+                raise ValueError("invalid model or recovery arguments")
+            history = await self._store.events(self._scope, cmd.slot)
+            if len(history) < cmd.expected:
+                raise Conflict("missing predecessor")
+            prefix = history[: cmd.expected]
+            prior = prefix[-1] if prefix else None
+            check_command(self._access, cmd, prior)
+            inputs = dependencies(cmd, prior)
+            guard = await self._guard(inputs, share=bool(prompt))
+            if cmd.action != "register" and not all(p.current for p in guard.proofs):
+                raise Conflict("historical basis requires revalidation")
+            request = fingerprint(
+                [
+                    self._access.data(),
+                    cmd.data(),
+                    prior.digest if prior else None,
+                    [
+                        provider.name,
+                        provider.model,
+                        prompt.identity,
+                        LIMITS.model_dump(),
+                        fingerprint(payload(cmd, prior, guard)),
+                    ]
+                    if prompt
+                    else None,
+                ]
+            )
+            if len(history) > cmd.expected:
+                saved = history[cmd.expected]
+                if saved.request != request:
+                    raise Conflict("operation or version already used")
+                guard = await self._guard(saved.inputs + saved.refs, share=bool(prompt))
+                await self._store.verify(self._scope, history[-1:], guard)
+                guard.check()
+                return Result(event=saved, duplicate=True)
+
+            advice = None
+            if prompt:
+                calls = await self._store.calls(self._scope, cmd.key)
+                if confirmed_rollback:
+                    if (
+                        len(calls) != 2
+                        or calls[-1].request != request
+                        or calls[-1].attempt.outcome != "accepted"
+                        or not calls[-1].advice
+                    ):
+                        raise Conflict("no verified suggestion to recover")
+                    advice = calls[-1].advice
+                elif calls:
+                    raise Conflict("reconcile original call before proceeding")
+                else:
+                    advice = await self._propose(
+                        cmd, prior, prompt, provider, request, inputs, guard
+                    )
+            event = decide(self._access, cmd, request, prefix, guard, advice, self._clock())
+            with self._obs.span("memory.commit"):
+                await self._store.append(event, guard)
+            saved = await self._store.events(self._scope, cmd.slot)
+            if len(saved) < event.version or saved[event.version - 1] != event:
+                raise Conflict("committed receipt unavailable")
+            await self._store.verify(self._scope, saved[-1:], guard)
+            guard.check()
+            return Result(event=event, duplicate=False)
+
+    async def _propose(self, cmd, prior, prompt, provider, request, inputs, guard):
+        prepared = None
+
+        def check(value):
+            nonlocal prepared
+            try:
+                validate(cmd, value)
+            except ValueError:
+                return "请核对候选类型和适用范围。"
+            prepared = value
+            return None
+
+        async def record(attempt: Attempt):
+            accepted = attempt.outcome == "accepted"
+            call = Call(
+                scope=self._scope,
+                slot=cmd.slot,
+                key=cmd.key,
+                actor=self._access.actor,
+                previous=prior.digest if prior else None,
+                at=self._clock(),
+                request=request,
+                refs=inputs,
+                attempt=attempt,
+                advice=prepared if accepted else None,
+            )
+            try:
+                await self._store.record(
+                    call, guard if accepted or attempt.outcome == "pending" else None
+                )
+            except PermissionError:
+                # Preserve metering without storing derived text after a mid-call revocation.
+                if accepted:
+                    failure = call.model_copy(
+                        update={
+                            "advice": None,
+                            "attempt": attempt.model_copy(update={"outcome": "denied"}),
+                        }
+                    )
+                    await self._store.record(failure, None)
+                raise
+
+        with self._obs.span("memory.model"):
+            return await Session(provider, self._obs, LIMITS, record).complete(
+                prompt,
+                payload(cmd, prior, guard),
+                tuple(ref.binding for ref in inputs),
+                guard.check,
+                check,
+            )

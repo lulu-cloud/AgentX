@@ -42,12 +42,14 @@ def local_docker(env: dict[str, str]) -> list[str]:
 def run_tests(port: int, execute_sql: Callable[[str], None]) -> int:
     app = secrets.token_hex(24)
     migration = secrets.token_hex(24)
+    retention = secrets.token_hex(24)
     execute_sql(f"""
         SELECT VERSION();
         CREATE DATABASE agentx;
         CREATE DATABASE migration_trial;
         CREATE DATABASE scratch;
         CREATE TABLE scratch.probe (id INT PRIMARY KEY) ENGINE=InnoDB;
+        CREATE USER 'ax_retention'@'%' IDENTIFIED BY '{retention}';
         CREATE USER 'ax_app'@'%' IDENTIFIED BY '{app}';
         CREATE USER 'ax_migration'@'%' IDENTIFIED BY '{migration}';
         GRANT SELECT, INSERT ON scratch.probe TO 'ax_app'@'%';
@@ -78,11 +80,16 @@ def run_tests(port: int, execute_sql: Callable[[str], None]) -> int:
         GRANT SELECT, INSERT ON agentx.evidence_calls TO 'ax_app'@'%';
         GRANT SELECT, INSERT ON agentx.research_versions TO 'ax_app'@'%';
         GRANT SELECT, INSERT ON agentx.research_calls TO 'ax_app'@'%';
+        GRANT SELECT, INSERT ON agentx.memory_events TO 'ax_app'@'%';
+        GRANT SELECT, INSERT ON agentx.memory_calls TO 'ax_app'@'%';
+        GRANT SELECT, INSERT, DELETE ON agentx.memory_calls TO 'ax_retention'@'%';
+        GRANT SELECT, DELETE ON agentx.memory_events TO 'ax_retention'@'%';
     """)
     env.update(
         AGENTX_TEST_PORT=str(port),
         AGENTX_TEST_APP_KEY=app,
         AGENTX_TEST_MIGRATION_KEY=migration,
+        AGENTX_TEST_RETENTION_KEY=retention,
     )
     return subprocess.call(
         [sys.executable, "-m", "pytest", "-v", "--durations=0", "tests/mysql_integration.py"],

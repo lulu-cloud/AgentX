@@ -26,6 +26,14 @@ __all__ = ["AsyncSpanExporter", "MemoryExporter", "Observability", "Usage"]
 
 # Only code-reviewed names, never dynamic labels, caller paths, messages or payloads.
 _MODULES = {
+    "memory.authorize": "agentx.memory",
+    "memory.audit": "agentx.memory",
+    "memory.recall": "agentx.memory",
+    "memory.trim": "agentx.memory",
+    "memory.write": "agentx.memory",
+    "memory.commit": "agentx.memory",
+    "memory.model": "agentx.memory",
+    "memory.erase": "agentx.memory",
     "research.run": "agentx.demo",
     "research.update": "agentx.research",
     "research.read": "agentx.research",

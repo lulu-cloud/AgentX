@@ -50,6 +50,11 @@ flowchart TD
     LLM --> ModelPort["Provider 接口"]
     Adapters --> ModelPort
     Memory --> DomainPorts
+    Memory --> LLM
+    Memory --> Authority["授权和版本读取接口"]
+    Sources["记忆来源适配器"] --> Authority
+    Sources --> State
+    Entry --> Sources
     Bridge["应用层的记忆、证据与审查适配器"] --> Ports
     Bridge --> Memory
     Bridge --> Evidence
@@ -112,7 +117,28 @@ flowchart LR
     S --> R[重建当时依据]
 ```
 
-模型可以建议保留或修订某个假设，程序保留旧版本和旧判断并分配新身份。原文留在 Evidence。调用意图、计量和暂存提案独立于快照的提交，具体恢复流程见[操作说明](RESEARCH.md)。当前不读取长期经验，也不发起新调查。
+模型可以建议保留或修订某个假设，程序保留旧版本和旧判断并分配新身份。原文留在 Evidence。调用意图、计量和暂存提案独立于快照的提交，具体恢复流程见[操作说明](RESEARCH.md)。研究更新流程尚不自动读取长期经验或发起新调查。
+
+## 第七轮的记忆治理与检索
+
+[ADR 0010](adr/0010-memory.md)调整模型能力的顺序。已有统一 Session 和计量回执，应用可以在任务结束后主动交给模型一份授权复盘材料。通用 [Memory](../src/agentx/memory/service.py) 接收程序命令或模型建议，只负责本次治理和检索。单次授权之外的执行调度仍由后续阶段承担。
+
+```mermaid
+flowchart LR
+    A[当前授权和指定来源] --> V[核验原件与版本]
+    V --> M[模型或程序提案]
+    M --> P[审核与保护检查]
+    P --> W[短事务追加事件]
+    W --> Q[按授权空间重建]
+    Q --> R[重读权威来源]
+    R --> H[场景选择和预算裁剪]
+    H --> U[应用确认使用]
+    U --> P
+    Q --> F[手动触发遗忘评估]
+    F --> P
+```
+
+[Sources](../src/agentx/memory_sources.py) 读取明示的材料或经 Research.read 复验的业务对象。股票应用和合成聊天可以用同一个 [SQLStore](../src/agentx/memory_sql.py)，每个用户与授权分区各自隔离。事实、观点、假设的正文按权限临时展开。模型不能创建权威引用、批准自身提案或改写研究档案。详见[检索与恢复示例](MEMORY.md)。
 
 ## 主动研究与被动复核的边界
 
@@ -128,7 +154,7 @@ DataX 负责文档工程。原件、来源、披露时间、修订、逐页或�
 
 ## 如何看清一次执行
 
-图中虚线表示统一观测入口。[合成观测 Demo](../src/agentx/demo.py)、Evidence 和轻量研究档案已接入。一次研究可跨多次运行与多条 Trace。按需用 research_id、run_id、task_id、attempt_id、call_id 关联。每个技术根由 SDK 生成 trace_id，每一步有独立 span_id。重试保留已有任务编号，更新尝试与调用编号，记录 retry_of。校验正常执行却拒绝错误引用时，`result=ok` 与 `business_decision=rejected` 同时出现。日志和 Span 不保留原句、提示词、模型解释、业务回执或密钥。
+图中虚线表示统一观测入口。[合成观测 Demo](../src/agentx/demo.py)、Evidence、轻量研究档案和 Memory 已接入。一次研究可跨多次运行与多条 Trace。按需用 research_id、run_id、task_id、attempt_id、call_id 关联。每个技术根由 SDK 生成 trace_id，每一步有独立 span_id。重试保留已有任务编号，更新尝试与调用编号，记录 retry_of。校验正常执行却拒绝错误引用时，`result=ok` 与 `business_decision=rejected` 同时出现。日志和 Span 不保留原句、提示词、模型解释、业务回执或密钥。
 
 入口在一个 asyncio 循环中显式打开 [Observability](../src/agentx/observability.py)，向调用方传入实例。每个作用域退出时用单调时钟计算耗时，以受控字段记录正常、失败、超时或取消。业务在作用域外处理异常。JSON 用于单步排查，私有 OpenTelemetry Provider 负责父子关系。默认不导出，显式接入内存 Exporter 后以有界队列异步传递。操作范围、字段限制和关闭代价见 [ADR 0005](adr/0005-observability.md)。
 
@@ -185,7 +211,7 @@ DataX 负责文档工程。原件、来源、披露时间、修订、逐页或�
 
 **读取与失效**
 
-查询按主体、任务用途、有效版本及截止时间过滤，展开前复查权限。来源被修订、撤回或到期时，关联条目停止作为当前依据，触发复核。新修订保留替代关系，历史归档只供有权审计或按时点回放。即使索引更新滞后，读取也要校验权威版本。Phase 4 先用确定性规则和人工审核，LLM 提取、语义审查和经验总结留到 Runtime 可用后。
+查询按主体、任务用途、有效版本及截止时间过滤，展开前复查权限。来源被修订、撤回或到期时，关联条目停止作为当前依据，触发复核。新修订保留替代关系，历史归档只供有权审计或按时点回放。即使索引更新滞后，读取也要校验权威版本。Phase 4 已接入人工审核、模型提炼、语义比较和遗忘建议。低风险经验可在授权下自动降权或归档。权限撤回与清除按[留存边界](MEMORY.md#retention)单独处理。
 
 **并发提交**
 

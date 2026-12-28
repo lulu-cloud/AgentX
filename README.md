@@ -8,6 +8,19 @@ AgentX 是独立的智能体平台，首个应用是股票研究。它要能接�
 
 第五轮在 Phase 2 中增加[邻段、有限补读和历史证据选择](docs/READING.md)。[第五轮工程评审](docs/reviews/round-05.md)区分已提交结果、离线重验和仍保留的失败。运行 `uv run --locked --offline python tests/reading_walkthrough.py` 可以看到四段输入如何只产生一条证据。合成演示不会调用真实服务。
 
+## 第七轮 · 一次失误如何帮助下一次任务
+
+[长期记忆](docs/MEMORY.md)可以从获准材料提炼经验，经审核按场景复用。看一份索引不完整的手册如何产生提醒，后来的一条反例又怎样改变它。用户偏好、经验与已有事实、研究和假设的版本引用共用检索入口。模型可建议遗忘，程序负责权限、版本和保护规则。
+
+在仓库根目录使用 Python 3.12，首次运行 `uv sync --locked` 后执行以下命令。输入是虚构手册与合成偏好，使用预设 Fake Model、模拟审核和临时 SQLite，不调用真实模型。
+
+```sh
+uv run --locked --offline python -m agentx.memory_demo
+uv run --locked --offline pytest -qs tests/test_memory_retrieval.py
+```
+
+第一条展示 v1 候选到 v6 归档。撤权之前可查看 6 版历史，撤权后连旧正文也不可读。第二条核对不同用户、场景、版本和预算下的完整命中集合。[ADR 0010](docs/adr/0010-memory.md)解释为何提前接入一次模型提案。当前没有后台治理、完整聊天、Working Memory、Agent Runtime 或生产部署。
+
 ## 第六轮 · 同一个研究问题如何继续
 
 **Evidence 第一版完成，Phase 3A 轻量档案通过工程验证。** 在仓库根目录使用 Python 3.12。首次运行 `uv sync --locked` 后试试下面的合成示例，退出即清理。
@@ -102,7 +115,7 @@ uv run --locked python scripts/test_mysql.py --confirm-local-docker
 
 针对 [P2-09](docs/reviews/phase-01.md)，脚本拒绝 Docker Context、Host、Config、证书路径和 TLS Verify 环境覆盖。只检查当前 Context 元数据，要求 default 和 unix:///var/run/docker.sock，拒绝末端软链接或非套接字。所有容器操作固定使用该端点。CI 在 GitHub 托管的一次性 Ubuntu 虚拟机上执行相同检查。自定义 Context 和 Docker Desktop 的链接端点可能被拒绝。
 
-通过检查后，脚本新建一次性 `mysql:8.4` 容器，使用随机密码和本机回环端口，不读取现有数据库目标。实际业务库升级到 0003。迁移账号另在空的 migration_trial 库验证升级、回退、再升级及拒绝非空回退。应用账号只能按表读取和追加四张证据表、两张研究表及 `scratch.probe`，不能操作迁移元数据、改写历史或执行 DDL。脚本结束时删除容器及匿名卷。缺少 Docker 或 MySQL 启动失败会报错。
+通过检查后，脚本新建一次性 `mysql:8.4` 容器，使用随机密码和本机回环端口，不读取现有数据库目标。实际业务库升级到 0004。迁移账号另在空的 migration_trial 库验证升级、回退、再升级及拒绝非空回退。应用账号只能按表读取和追加四张证据表、两张研究表、两张记忆表及 `scratch.probe`，不能操作迁移元数据、改写历史或执行 DDL。另设隔离留存账号，只能在两张记忆表上执行指定清除所需的操作。脚本结束时删除容器及匿名卷。缺少 Docker 或 MySQL 启动失败会报错。
 
 ## 配置与事务
 

@@ -19,7 +19,8 @@ from agentx.observability import Observability
 from agentx.persistence import DatabaseSettings, open_database
 
 EVIDENCE = ["evidence_assessments", "evidence_batches", "evidence_calls", "evidence_entries"]
-BUSINESS = EVIDENCE + ["research_calls", "research_versions"]
+RESEARCH = ["research_calls", "research_versions"]
+BUSINESS = EVIDENCE + ["memory_calls", "memory_events"] + RESEARCH
 
 
 @pytest.fixture(scope="module")
@@ -43,9 +44,11 @@ async def schema(app):
         versions = (
             await session.scalars(text("SELECT version_num FROM alembic_version"))
         ).all()
-        expected = (
-            BUSINESS if versions == ["0003"] else EVIDENCE if versions == ["0002"] else []
-        )
+        expected = {
+            "0002": EVIDENCE,
+            "0003": EVIDENCE + RESEARCH,
+            "0004": BUSINESS,
+        }.get(versions[0] if versions else None, [])
         assert tables == ["alembic_version"] + expected
         return versions
 
@@ -78,7 +81,9 @@ def migration_history(app):
     for command, revision in [
         ("upgrade", "0001"),
         ("upgrade", "0002"),
+        ("upgrade", "0003"),
         ("upgrade", "head"),
+        ("downgrade", "0003"),
         ("downgrade", "0002"),
         ("downgrade", "0001"),
         ("downgrade", "base"),
@@ -100,15 +105,17 @@ def test_migrations_from_empty_schema(migration_history):
         ["0001"],
         ["0002"],
         ["0003"],
+        ["0004"],
+        ["0003"],
         ["0002"],
         ["0001"],
         [],
-        ["0003"],
+        ["0004"],
     ]
 
 
 def test_migration_refuses_drop_even_if_only_a_call_intent_exists(app, migration_history):
-    assert migration_history[-1] == ["0003"]
+    assert migration_history[-1] == ["0004"]
     isolated, env = migration_trial(app)
 
     async def seed():
@@ -155,6 +162,32 @@ def test_migration_refuses_drop_even_if_only_a_call_intent_exists(app, migration
     )
     assert result.returncode and b"refusing to drop nonempty research tables" in result.stderr
     assert asyncio.run(schema(isolated)) == ["0003"]
+    subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        env=env,
+        check=True,
+        timeout=30,
+    )
+
+    async def seed_memory():
+        async with open_database(isolated) as sessions, sessions.begin() as tx:
+            assert await tx.scalar(text("SELECT COUNT(*) FROM research_calls")) == 1
+            await tx.execute(
+                text(
+                    "INSERT INTO memory_calls (scope,slot,operation,stage,digest,payload) "
+                    "VALUES ('s','k','op','intent','d','synthetic')"
+                )
+            )
+
+    asyncio.run(seed_memory())
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", "downgrade", "0003"],
+        env=env,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode and b"refusing to drop nonempty memory tables" in result.stderr
+    assert asyncio.run(schema(isolated)) == ["0004"]
 
 
 @pytest.mark.asyncio
@@ -168,7 +201,7 @@ async def test_invalid_login_is_rejected(app):
 
 @pytest.mark.asyncio
 async def test_app_cannot_migrate(app, migration_history):
-    assert migration_history[-1] == ["0003"]
+    assert migration_history[-1] == ["0004"]
     async with open_database(app) as sessions:
         async with sessions.begin() as session:
             assert (await session.scalars(text("SHOW TABLES"))).all() == BUSINESS
@@ -356,7 +389,7 @@ async def test_business_transaction_rollback_and_unknown_commit_reconciliation(a
             await service.register(req)
         assert not (await book.history(scope)).batches
         async with sessions.begin() as tx:
-            for table in BUSINESS:
+            for table in EVIDENCE + RESEARCH:
                 assert (
                     await tx.scalar(text(f"SELECT COUNT(*) FROM {table} WHERE research=13"))
                 ) == 0
@@ -482,3 +515,45 @@ async def test_research_mysql_second_period_single_connection_pool(app):
                         await tx.scalar(text(f"SELECT COUNT(*) FROM {table} WHERE research=63"))
                         == expected
                     )
+
+
+@pytest.mark.asyncio
+async def test_memory_unique_intent_and_competing_review(app):
+    from memory_checks import race
+
+    async with open_database(app) as sessions:
+        await race(sessions)
+
+
+@pytest.mark.asyncio
+async def test_memory_rollback_reconcile_and_lost_commit(app):
+    from memory_checks import recover
+
+    await recover(lambda: open_database(app, pool_size=1, pool_timeout=1))
+
+
+@pytest.mark.asyncio
+async def test_memory_versioned_references_single_pool_slot(app):
+    from memory_checks import authority
+
+    async with open_database(app, pool_size=1, pool_timeout=1) as sessions:
+        await authority(sessions)
+
+
+@pytest.mark.asyncio
+async def test_memory_separate_retention_account_erases_one_slot(app):
+    from memory_checks import purge
+
+    retention = app.model_copy(
+        update={
+            "username": "ax_retention",
+            "password": SecretStr(os.environ["AGENTX_TEST_RETENTION_KEY"]),
+        }
+    )
+    async with open_database(app) as sessions, open_database(retention) as privileged:
+        async with privileged.begin() as tx:
+            assert list(await tx.scalars(text("SHOW TABLES"))) == [
+                "memory_calls",
+                "memory_events",
+            ]
+        await purge(sessions, privileged)
