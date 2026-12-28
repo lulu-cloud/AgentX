@@ -170,7 +170,7 @@ def chinese(data: dict) -> str:
             )
         if not count:
             lines.append("  无")
-    lines.append("本次解决")
+    lines.append("本次提案移出待查清单的问题（需人工核对是否答全）")
     lines.extend(
         f"  {r['question']['id']} {r['question']['text']}　{r['explanation']}"
         for r in state["resolved"]

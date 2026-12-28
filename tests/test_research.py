@@ -94,7 +94,11 @@ async def test_two_periods_reopen_pin_versions_and_replay(tmp_path):
             history, states = await app.read(both)
             assert states == (v1, v2) and len(history.entries) == 8
             assert len(report(history, states, "history")["history"]) == 2
-            assert "Q1.2" in chinese(report(history, states, "diff"))
+            text = chinese(report(history, states, "diff"))
+            assert "Q1.2" in text and "本次解决" not in text
+            assert "本次提案移出待查清单的问题（需人工核对是否答全）" in text
+            answer = v2.resolved[0]
+            assert f"{answer.question.id} {answer.question.text}　{answer.explanation}" in text
             async with sessions.begin() as tx:
                 assert await tx.scalar(sa.select(sa.func.count()).select_from(calls)) == 8
                 for row in await tx.execute(versions.select()):
