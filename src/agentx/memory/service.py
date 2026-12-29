@@ -172,6 +172,9 @@ class Memory:
             at = query.as_of or now
             if at > now:
                 raise ValueError("future query")
+            # Match eligible(): as_of equal to now still returns current hits. A write
+            # between sampling the clock and reading the partition may already supersede one.
+            past_review = query.historical and at < now
             events = await self._store.events(self._scope)
             # Build only a request-local index. Never fall back to a superseded version.
             heads = {e.slot: e for e in events}
@@ -181,7 +184,7 @@ class Memory:
             hidden = {}
             for slot, head in heads.items():
                 event = snapshot.get(slot)
-                if not event or (event != head and not query.historical):
+                if not event or (event != head and not past_review):
                     reason = "superseded" if event else "future"
                 else:
                     # Structural exclusions never return identifiers. Avoid loading
@@ -206,7 +209,7 @@ class Memory:
                 # exceptions applicable at either endpoint block broader preferences.
                 if slot.kind == "identity" and (
                     (event and not outside(event, query, at, at))
-                    or (not query.historical and not outside(head, query, now, now))
+                    or (not past_review and not outside(head, query, now, now))
                 ):
                     hidden[slot.topic] = max(specificity(slot), hidden.get(slot.topic, -1))
                 checked.append(Excluded(reason=reason, slot=visible_slot))
@@ -217,7 +220,7 @@ class Memory:
                     self._scope, tuple(heads.values()), guard, complete=True
                 )
                 guard.check()
-                if query.historical and query.as_of:
+                if past_review:
                     return
                 # A slow local scorer can cross an expiry or a new preference's start.
                 end = self._clock()

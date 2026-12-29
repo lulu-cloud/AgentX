@@ -18,6 +18,7 @@ from agentx.memory_sql import SQLStore
 from agentx.observability import MemoryExporter, Observability
 
 NOW = datetime(2026, 12, 28, tzinfo=UTC)
+EARLIER = NOW - timedelta(seconds=1)
 QUERY = Query(scene=SLOT.scene, question="how to troubleshoot?")
 DOC = Document("QA", "Atlas", "状态灯", "电池故障")
 
@@ -250,6 +251,108 @@ async def test_changes_during_ranking_invalidate_the_batch_even_on_fallback(faul
         await approve(app, sources, SLOT.model_copy(update={"until": until}))
         with pytest.raises(Conflict if fault == "expire" else PermissionError):
             await app.recall(QUERY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["since", "until"])
+@pytest.mark.parametrize(
+    "historical,as_of",
+    [
+        (False, None),
+        (True, None),
+        (True, NOW),
+        (False, EARLIER),
+        (True, EARLIER),
+    ],
+)
+async def test_only_past_reviews_can_cross_an_interval_boundary(boundary, historical, as_of):
+    now = EARLIER
+    edge = NOW + timedelta(seconds=1)
+    sources = Sources(CASE, notes=NOTES)
+
+    def score(_, docs):
+        nonlocal now
+        now = edge + timedelta(seconds=1)
+        return (1.0,) * len(docs)
+
+    async with disposable() as sessions, Observability(stream=StringIO()) as obs:
+        app = Memory(
+            SQLStore(sessions), sources, obs, OWNER, clock=lambda: now, ranker=Local(score)
+        )
+        await approve(app, sources, SLOT.model_copy(update={boundary: edge}))
+        if boundary == "since":
+            # Keep one other candidate so scoring runs before the second slot becomes active.
+            await approve(app, sources, SLOT.model_copy(update={"topic": "旁证"}))
+        now = NOW
+        query = QUERY.model_copy(update={"historical": historical, "as_of": as_of})
+        if historical and as_of == EARLIER:
+            (hit,) = (await app.recall(query)).hits
+            assert hit.historical and "historical_only" in hit.why
+            assert hit.slot.topic == ("旁证" if boundary == "since" else SLOT.topic)
+        else:
+            with pytest.raises(Conflict, match="interval changed"):
+                await app.recall(query)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["archive", "new_preference", "replace_preference"])
+@pytest.mark.parametrize(
+    "historical,as_of", [(False, None), (True, None), (True, NOW), (True, EARLIER)]
+)
+async def test_head_changed_between_clock_and_snapshot(change, historical, as_of):
+    now = EARLIER
+    general = Slot(kind="identity", topic="风格")
+    specific = general.model_copy(update={"scene": SLOT.scene})
+    notes = (
+        Note(key="global", version=1, kind="declaration", text="常规"),
+        Note(key="study", version=1, kind="declaration", text="旧例外"),
+        Note(key="update", version=1, kind="declaration", text="新例外"),
+    )
+    sources = Sources(CASE, notes=(*NOTES, *notes))
+    seen = []
+
+    def score(_, docs):
+        seen.extend(docs)
+        return (1.0,) * len(docs)
+
+    async with disposable() as sessions, Observability(stream=StringIO()) as obs:
+        writer = Memory(SQLStore(sessions), sources, obs, OWNER, clock=lambda: now)
+        if change == "archive":
+            await approve(writer, sources)
+            mutation = command("archive", 2)
+            expected = LESSON.text
+        else:
+            default, old, new = [await sources.pin("note", n.key, n.version) for n in notes]
+            await writer.write(command("declare", slot=general, refs=(default,)))
+            replace = change == "replace_preference"
+            if replace:
+                await writer.write(command("declare", slot=specific, key="old", refs=(old,)))
+            mutation = command(
+                "declare", 1 if replace else 0, slot=specific, key="new", refs=(new,)
+            )
+            expected = notes[1].text if replace else notes[0].text
+
+        class Interrupt(SQLStore):
+            async def events(self, scope, slot=None):
+                nonlocal now
+                now = NOW + timedelta(seconds=1)
+                await writer.write(mutation)
+                return await super().events(scope, slot)
+
+        now = NOW
+        app = Memory(
+            Interrupt(sessions), sources, obs, OWNER, clock=lambda: now, ranker=Local(score)
+        )
+        answer = await app.recall(
+            QUERY.model_copy(update={"historical": historical, "as_of": as_of})
+        )
+        if as_of == EARLIER:
+            (hit,) = answer.hits
+            assert (
+                hit.historical and "historical_only" in hit.why and hit.content.text == expected
+            )
+        else:
+            assert not answer.hits and not seen
 
 
 @pytest.mark.asyncio
