@@ -1,5 +1,7 @@
 """Apply a committed action once. These transitions do no I/O."""
 
+import secrets
+
 from agentx.llm import decode
 from agentx.runtime.checkpoint import (
     Checkpoint,
@@ -23,7 +25,9 @@ def _ask(state: Checkpoint, task: TaskState, now: int, **values):
     ledger = state.ledger()
     ledger.question()
     q = Interaction(
-        request_id=state.allocate(),
+        run_id=state.run_id,
+        # Local sequence numbers from two runs are interchangeable at a UI boundary.
+        request_id=secrets.randbits(63) or 1,
         task_id=task.task_id,
         attempt_id=task.attempt_id,
         iteration=task.iteration,
@@ -212,7 +216,9 @@ def apply_result(
     call = state.invocation(t.current)
     if call.stage != "received":
         raise InvalidCheckpoint("missing receipt")
-    if call.kind == "model":
+    if call.error in ("timeout", "permission"):
+        t.finish("failed", call.error, now)
+    elif call.kind == "model":
         _model(state, t, call, work, now, batch)
     else:
         _tool(t, call, tools, work)

@@ -205,18 +205,21 @@ class Documents:
                 "列出可查报告、披露日与期间。所有检索均限获准节选，未命中不证明未披露。",
                 Empty,
                 self.list_reports,
+                requires_verify=True,
             ),
             Tool(
                 "search_document",
                 "原文或章节子串检索，空格分词取并集，最多6段。period 用完整报告期，缺省 all。",
                 Search,
                 self.search_document,
+                requires_verify=True,
             ),
             Tool(
                 "read_section",
                 "传入原段落 ref 重读，可用 radius 补读同页前后各至多3段，仅含获准片段。",
                 Section,
                 self.read_section,
+                requires_verify=True,
             ),
         )
         if financial:
@@ -226,12 +229,14 @@ class Documents:
                     "读取财报指标及单位，period 为报告期如 2025FY、2026Q3，缺省 all。",
                     Period,
                     self.query_metrics,
+                    requires_verify=True,
                 ),
                 Tool(
                     "query_timeseries",
                     "读取披露前后已计算的价格窗口。period 为报告期，缺省 all。",
                     Period,
                     self.query_timeseries,
+                    requires_verify=True,
                 ),
             )
         return result
@@ -319,11 +324,13 @@ class PriorResearch:
                 "读上次研究档案、旧假设、未解问题及旧证据编号。",
                 Empty,
                 self.get_research_state,
+                requires_verify=True,
             ),
             Tool(
                 "get_evidence",
                 "按旧档案中的 evidence_refs 单个编号展开当时的事实、评估和局限。",
                 EvidenceRef,
                 self.get_evidence,
+                requires_verify=True,
             ),
         )

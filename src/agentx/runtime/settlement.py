@@ -12,6 +12,7 @@ from agentx.runtime.receipts import Receipt, Ticket
 class Outcome:
     usage: tuple[int, int] | None
     result: dict | None = field(repr=False)
+    freeze: bool = False
 
 
 def _units(pair):
@@ -69,7 +70,8 @@ def inspect_receipt(
             (type(reply.model) is str and reply.model == model)
             or (reply.model is None and allow_unreported)
         ):
-            return Outcome(usage, {"error": "response"})
+            # A different model is not covered by the agreed unit prices.
+            return absent
         if type(reply.status) is not str or reply.status != "completed":
             reason = reply.status if reply.status in ("incomplete", "refusal") else "response"
             return Outcome(usage, {"error": reason})
@@ -87,6 +89,18 @@ def inspect_receipt(
         except Exception:
             return Outcome(None, {"error": "invalid_result"})
     return Outcome(receipt.usage, None)
+
+
+def agrees(call: Invocation, outcome: Outcome) -> bool:
+    """An identity match alone does not resolve inconsistent attestations."""
+    if (
+        outcome.usage
+        and call.metered_us
+        and (call.input_tokens, call.output_tokens) != outcome.usage
+    ):
+        return False
+    known = call.result_digest or call.late_digest or call.metering_digest
+    return not known or outcome.result is None or known == fingerprint(outcome.result)
 
 
 def settle(

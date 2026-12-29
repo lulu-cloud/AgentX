@@ -136,6 +136,7 @@ def assemble(store, opts, client, obs):
         max_runs=1,
         max_tasks=2,
         lease_s=LEASE,
+        reconcile_s=2.0 if opts.get("variant") == "intent" else 300.0,
     )
 
 
@@ -170,6 +171,8 @@ async def exercise(rt, options, report):
         report["metered"] = await rt.reconcile(run_id, options["meter"])
         return
     report["discovered"] = run_id in await rt.list_recoverable_runs()
+    if options.get("meet"):
+        exchange(ready=report["discovered"])
     if "expired_id" in options:
         assert not await rt.pending(run_id)
         try:

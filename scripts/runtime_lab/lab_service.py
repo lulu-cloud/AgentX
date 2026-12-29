@@ -136,6 +136,7 @@ class Provider:
 
     async def read(self, args):
         receipt = await self._post(current_ticket(), args.model_dump())
+        self.pause("tool.http.received")
         return receipt.items
 
     async def lookup(self, ticket):

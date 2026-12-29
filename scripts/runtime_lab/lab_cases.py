@@ -85,7 +85,18 @@ async def approval(x):
     other = x.data["hosts"][0]["other"]
     assert other["status"] == "completed" and len(x.executions(other["run_id"])) == 1
     print("最大活跃运行数 1。A 仍在等待，B 已在同一 Runtime 完成。")
-    if x.data["case"] == "F08":
+    if variant == "issued":
+        issued = await x.crash("tool.http.received", answer=True)
+        assert issued["humans"][0]["status"] == "consumed"
+        assert issued["calls"][-1]["stage"] == "sent"
+        assert issued["humans"][0]["call_id"] == issued["calls"][-1]["call_id"]
+        assert len(x.executions(x.run_id)) == 2
+        report = await resume(x)
+        assert any(
+            e["event"] == "lookup" and e["found"] and e["ticket"]["kind"] == "tool"
+            for e in x.journal.events
+        )
+    elif x.data["case"] == "F08":
         answered = await x.crash("human.responded", answer=True)
         assert answered["humans"][0]["status"] == "answered"
         assert not answered["budget"]["tools"]
@@ -105,6 +116,25 @@ async def approval(x):
 
 
 async def pending_http(x):
+    if x.data["variant"] == "intent":
+        # The lab knows we have not issued the HTTP request. Recovery has only
+        # a committed intent and cannot distinguish this gap from a lost reply.
+        sent = await x.crash("model.sent", new=True)
+        cutoff = sent["calls"][0]["review_us"]
+        now = x.data["samples"][-1]["row"]["observed_us"]
+        await asyncio.sleep(max(0, (cutoff - now) / 1e6) + 0.05)
+        await resume(x)
+        final = await x.sample("超过核对期限")
+        assert final["status"] == "manual_review" and final["unsettled"]
+        assert final["calls"][0]["reconciliation"] == "manual"
+        assert final["deadline_us"] == sent["deadline_us"]
+        assert not final["active"] and not x.executions(x.run_id)
+        assert final["budget"] == sent["budget"]
+        assert final["budget"]["held_tokens"] == 10000
+        assert final["budget"]["held_micros"] == 22000
+        assert x.run_id in await x.rt.list_unsettled_runs()
+        assert x.run_id not in await x.rt.list_recoverable_runs()
+        return
     # Real HTTP request reached the server and was charged. Not even the
     # response headers may be sent until the parent explicitly releases them.
     x.journal.hold = True
@@ -137,6 +167,27 @@ async def pending_http(x):
 
 
 async def ownership(x):
+    if x.data["variant"] == "race":
+        await x.crash("run.created", new=True)
+        x.journal.hold = True
+        async with x.child(meet=True) as a, x.child(meet=True) as b:
+            for ready in await asyncio.gather(a.message(), b.message()):
+                assert ready["ready"]
+            await asyncio.gather(a.send(), b.send())
+            # Hold the first dispatch open until the other process has lost.
+            async with asyncio.TaskGroup() as group:
+                jobs = [group.create_task(host.finish()) for host in (a, b)]
+                done, pending = await asyncio.wait(
+                    jobs, timeout=20, return_when=asyncio.FIRST_COMPLETED
+                )
+                assert len(done) == len(pending) == 1 and done.pop().result()["busy"]
+                assert await asyncio.to_thread(x.journal.executed.wait, 10)
+                held = await x.sample("两进程同时申请，一个 Busy")
+                assert held["epoch"] == 1 and len(x.executions(x.run_id)) == 1
+                x.journal.release.set()
+            assert pending.pop().result()["status"] == "completed"
+        assert (await x.verify())["epoch"] == 1
+        return
     if x.data["variant"] == "takeover":
         # Freeze the process itself, including its heartbeats. The HTTP result
         # is in worker memory and has not reached the runtime yet.
@@ -202,8 +253,10 @@ async def cancel(x):
 CASES = {case: checkpoint for case in BOUNDARIES}
 CASES.update(F03=pending_http, F07=approval, F08=approval, F10=ownership, F11=cancel)
 EXTRAS = {
+    "F03": ("intent",),
     "F07": ("decline", "expired"),
+    "F08": ("issued",),
     "F09": ("rollback",),
-    "F10": ("takeover",),
+    "F10": ("takeover", "race"),
     "F11": ("race",),
 }

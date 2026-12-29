@@ -30,10 +30,12 @@ if view["status"] == "waiting_human":
 
 - `run_id` 用宿主预先保存的唯一正整数，小于 2⁶³。同一分区、同一编号只能创建一行。省略时由入口生成。要处理创建提交确认丢失，请提前分配编号。遇到 `RunExists` 或 `StoreError`，先查同一分区的原号和原命令。不能换号自动重建，查不到记录也不能证明外部没有执行。
 - `submit` 只创建，`recover` 执行到待办、待核对或结束，返回 `get_status` 同形的快照。`list_recoverable_runs(after=..., limit=...)` 按号列活动项，可能包括他人正在执行的运行。遇到 `Busy` 等待原持有者结束或租约到期，按原号检查。分页不是一致性快照，新到的小编号可能要下一次完整扫描才能看到。`cancel` 提交后不再接受业务推进，不承诺撤回已发出的请求。
-- `pending` 只向同一可信宿主返回尚未答复的有效问题。`await rt.respond(rid, qid, approved=True)` 批准本次具体操作，传 `False` 拒绝，澄清用 `answer="…"`。应答本身不执行工具。之后调用 `recover`，重复、过期或已取消的答复均不生效。`get_result` 对未结束运行返回 `None`，结束后重新验权并返回任务候选、引用、状态与原因。`completed` 只通过程序可检验的条件。
+- `pending` 只向同一可信宿主返回尚未答复的有效问题。`await rt.respond(rid, qid, approved=True)` 批准本次具体操作，传 `False` 拒绝，澄清用 `answer="…"`。接口同时核对运行号与随机待办号。调用端应使用同一条待办返回的 `run_id` 和 `request_id`，跨进程传输用无损整数或十进制文本。应答本身不执行工具。之后调用 `recover`，重复、过期或已取消的答复均不生效。`get_result` 对未结束运行返回 `None`，结束后重新验权并返回任务候选、引用、状态与原因。`completed` 只通过程序可检验的条件。
 - `authorize()` 是受信、快速、无副作用的同步检查，返回当前授权代次或 `None`。分区应含租户、任务用途和已认证主体。`revision` 要覆盖代码、模型配置、账单归属与数据约束。工具版本和 `Tool.authorize` 要覆盖实际权限及快照。版本变化会阻断旧任务。运行编号、摘要和回执编号都不能用于登录或批准。
-- 静态任务由保存的参数重建。使用 `Task.verify` 或 `recall` 时，必须提供同步 `resolve(run_id) -> tuple[Task, ...]`，只重装原计划及回调，不做 I/O。动态材料必须在 `verify` 复查原版本、时间、撤权和分享权限，工具也要在服务端复查。适配器需要可重新定位的引用。新实例使用 [Experiences.verify_pinned](../src/agentx/runtime_memory.py) 时由宿主绑定允许的主题，禁止从摘要推测主题并扩大查询。没有可验证的旧版就停止。测试见[现有应用接入](../tests/test_reliable_app.py)。
+- 静态任务由保存的参数重建。使用 `Task.verify` 或 `recall` 时，必须提供同步 `resolve(run_id) -> tuple[Task, ...]`，只重装原计划及回调，不做 I/O。被动召回和标为 `Tool.requires_verify=True` 的工具必须配 `Task.verify`。内置记忆、数据文档和既有研究工具均带此标志。自定义动态工具须显式声明，宿主还须为初始动态材料配置复验。`verify` 复查原版本、时间、撤权和分享权限，工具也要在服务端复查。适配器需要可重新定位的引用。新实例使用 [Experiences.verify_pinned](../src/agentx/runtime_memory.py) 时由宿主绑定允许的主题，禁止从摘要推测主题并扩大查询。没有可验证的旧版就停止。测试见[现有应用接入](../tests/test_reliable_app.py)。
 - 一个宿主在一个 asyncio 循环复用实例。`max_runs`、`max_tasks`、`max_tools` 限制实例内的同时执行数。独立任务可并发，每个任务轮次内的工具依次执行。所有者默认租约 15 秒，每三分之一租期续期。跨进程的约束按同一运行生效。没有全服务限流、自动唤醒或可跨机器的外部锁。
+
+持久化新内容前，异步复验已读、批次中尚未合并及本次返回的材料。短事务内同步核对授权代次。撤权后不能接纳新正文，已产生的可信计量仍要入账。宿主同步授权与工具授权必须仅查本地状态、及时反映代次变化。授权服务、MySQL 与 HTTP 不能原子提交。取消或撤权发生在最终放行之后时，请求仍可能到达服务端。适配器必须独立检查，已合法保存的旧内容不会随撤权自动物理删除。
 
 ## 回执怎样使用
 
@@ -49,6 +51,8 @@ if view["status"] == "waiting_human":
 |过账超额|据实记录并冻结后续消费|已结束运行不重新启动|
 
 `lookup(ticket)` 是异步受信读取。返回 `None` 表示暂时无法确认，`Receipt(ticket, reply=...)` 返回原模型输出，`items=...` 返回原工具结果。仅有独立计量时用 `usage=(input_tokens, output_tokens)`。只有确定的失败才使用 `error="failed"` 或 `"retryable"`。没有提交外部证明的通用管理员写入口。有效动作与可信计量独立。查询成本在替身中为零，若查询本身收费，必须另行设计限额后才能接入。
+
+计量回执携带业务结果时，模型身份须符合固定配置，按已校验的规范动作或结果计算摘要并与已有记录匹配。只有可核验的原始内容或独立可信计量可冲回预占。先核销后恢复的业务结果也要与计量所附的摘要一致。没有返回的超时沿未知路径处理。已返回但逾时的直接调用只接纳可信计量，停止该任务。协作式取消不能强行打断阻塞住事件循环的代码，超时补检只能阻止迟到内容继续推进。
 
 `list_unsettled_runs` 包括已结束但还有待核对记录的运行。调用 `reconcile(run_id, call_id)` 只通过已装配的适配器核销，终态只补计量或迟到摘要。服务不支持查询时保留责任，联系有权限核对原服务账单的人。计量可以独立补齐，只有活跃运行中的 `recover` 才能消费迟到业务结果。默认对账线为发送意图后 300 秒与运行绝对截止时间的较早者，重启不能延长。在下一次受控检查时，对逾期未确认的外部结果转 `manual_review`，对缺用量的已知结果显示 `reconciliation=manual`。没有独立计时服务。定价由宿主给出可信的上下界，未配置价格时数值不能当作真实账单。Runtime 不接管各厂商总额度，旧实验仍关闭。
 
@@ -66,7 +70,7 @@ Python 3.12，在仓库根目录。第一组完全离线，无需数据库服务
 
 ```sh
 uv sync --locked
-uv run --no-sync pytest -q tests/test_reliable_runtime.py tests/test_reliable_app.py tests/test_runtime_context_recovery.py tests/test_runtime_admission.py
+uv run --no-sync pytest -q tests/test_reliable_runtime.py tests/test_reliable_review.py tests/test_reliable_app.py tests/test_runtime_context_recovery.py tests/test_runtime_admission.py
 ```
 
 第二组使用仓库的[隔离 Docker 检查](../README.md)。仅在已经核实默认 Unix socket 属于本机一次性测试 daemon 时执行，首次可能需要获取 MySQL 镜像。每次命令创建一个独立数据库，结束即清理。单独运行 F06 时回车继续，F07 输入 `y` 或 `n`，F03 回车开放原号回执。非交互 F07 还检查拒绝和过期。省略 `--case` 运行完整迁移、事务和故障集。默认不会请求任何真实模型。
@@ -78,4 +82,4 @@ uv run --no-sync python scripts/test_mysql.py --confirm-local-docker --case F03 
 uv run --no-sync python scripts/test_mysql.py --confirm-local-docker
 ```
 
-[实验代码](../scripts/runtime_lab/lab_cases.py)用运行在宿主进程外的回环 HTTP 服务记录每次执行和模拟费用。F09 在 SQLAlchemy 方言边界隐去 MySQL 已提交或已回滚的返回。F10 包含暂停旧进程至新持有者接管。F11 包含终态与取消竞争。故障注入只在实验进程中生效。外部账本自身损坏、机房故障、数据库主从切换和第三方收费语义均未验证。
+[实验代码](../scripts/runtime_lab/lab_cases.py)用运行在宿主进程外的回环 HTTP 服务记录每次执行和模拟费用。F03 还验证发送意图已提交但请求未触达替身，过期转人工且不退款。F08 还覆盖审批已经消费、工具已执行且本地尚无回执。F09 在 SQLAlchemy 方言边界隐去 MySQL 已提交或已回滚的返回。F10 包含同步放行两个恢复进程和暂停旧进程至新持有者接管。F11 包含终态与取消竞争。故障注入只在实验进程中生效。外部账本自身损坏、机房故障、数据库主从切换和第三方收费语义均未验证。

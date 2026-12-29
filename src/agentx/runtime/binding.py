@@ -8,9 +8,10 @@ from time import monotonic
 from agentx.llm import Provider, fingerprint
 from agentx.observability import Observability
 from agentx.runtime.checkpoint import Checkpoint, TaskState
-from agentx.runtime.context import _INSTRUCTIONS, WorkingMemory, grant
+from agentx.runtime.context import _INSTRUCTIONS, WorkingMemory, _combine, grant
 from agentx.runtime.contracts import Item, Limits, Task, Tool, _text, action_schema
 from agentx.runtime.lifecycle import Run
+from agentx.runtime.settlement import items_of
 from agentx.runtime.work_state import definition, load_work
 
 type Resolver = Callable[[int], tuple[Task, ...]]
@@ -91,6 +92,11 @@ class Binding:
         TopologicalSorter(graph).prepare()
         capabilities = []
         for task in tasks:
+            if task.verify is None and (
+                task.recall is not None
+                or any(self.tools[k].requires_verify for k in task.tools)
+            ):
+                raise ValueError("dynamic sources require verification")
             for key in task.tools:
                 tool = self.tools[key]
                 capabilities.append(
@@ -100,6 +106,7 @@ class Binding:
                         tool.max_bytes,
                         tool.cost_micros,
                         tool.retries,
+                        tool.requires_verify,
                         tool.timeout_s,
                         grant(tool, task),
                     ]
@@ -145,7 +152,33 @@ class Binding:
         work = WorkingMemory(task) if t.work is None else load_work(task, self.tools, t.work)
         return run, step, work
 
-    async def verify_all(self, state: Checkpoint, now: int):
+    def fence(self, tasks: dict[int, Task]) -> Callable[[], bool]:
+        """Recheck cheap, synchronous host generations after taking a DB lock."""
+
+        def stamp():
+            return (
+                self.authorized(),
+                self.adapter(),
+                tuple(
+                    (tool.version, grant(tool, task))
+                    for task in tasks.values()
+                    for tool in (self.tools[k] for k in task.tools)
+                ),
+            )
+
+        before = stamp()
+
+        def unchanged():
+            try:
+                return before == stamp()
+            except Exception:
+                return False
+
+        return unchanged
+
+    async def verify_all(
+        self, state: Checkpoint, *, task_id: int | None = None, additions: tuple[Item, ...] = ()
+    ):
         tasks = self.restore(state)
         for t in state.tasks:
             task = tasks[t.task_id]
@@ -155,8 +188,20 @@ class Binding:
             # Verify even the evidence of already-completed dependencies. A waiting
             # run may contain drafts from before the last authority revision.
             work.check_grants()
-            if work.task.verify is not None and (
-                await work.task.verify(tuple(work.items().values())) is not True
+            # A batch can be interrupted before rows move to WorkingMemory.
+            current = work.items()
+            for proposal in t.proposals:
+                for row in proposal.items:
+                    _combine(current, Item(**row))
+            if t.current and (result := state.invocation(t.current).result):
+                for item in items_of(result):
+                    _combine(current, item)
+            if task_id == t.task_id:
+                for item in additions:
+                    _combine(current, item)
+            if (
+                task.verify is not None
+                and await task.verify(tuple(current.values())) is not True
             ):
                 raise PermissionError("unverified sources")
             work.check_grants()

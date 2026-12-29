@@ -65,6 +65,7 @@ class Invocation(_Data):
     result: dict | None = Field(default=None, repr=False)
     result_digest: str = ""
     late_digest: str = ""
+    metering_digest: str = ""
     result_refs: list[str] = Field(default_factory=list, repr=False)
 
     def ticket(self, run_id: int) -> Ticket:
@@ -102,6 +103,7 @@ class Proposal(_Data):
 
 
 class Interaction(_Data):
+    run_id: PositiveInt
     request_id: PositiveInt
     task_id: PositiveInt
     attempt_id: PositiveInt
@@ -390,7 +392,8 @@ class Checkpoint(_Data):
             return False
         ids = [i for t in self.tasks for i in (t.task_id, t.attempt_id)]
         ids.extend(c.call_id for c in self.calls)
-        ids.extend(q.request_id for q in self.humans)
+        if len({q.request_id for q in self.humans}) != len(self.humans):
+            return False
         if len(set(ids)) != len(ids) or max(ids) > self.sequence:
             return False
         for c in self.calls:
@@ -421,7 +424,8 @@ class Checkpoint(_Data):
         for q in self.humans:
             t = self.task(q.task_id)
             if (
-                t.attempt_id != q.attempt_id
+                q.run_id != self.run_id
+                or t.attempt_id != q.attempt_id
                 or self.binding != q.binding
                 or q.scope != t.plan["scope"]
                 or q.expires_us

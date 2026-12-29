@@ -149,6 +149,8 @@ class Tool:
     max_bytes: int = 24_000
     retries: int = 0
     cost_micros: int = 0
+    # Dynamic source tools cannot safely reload cached projections without Task.verify.
+    requires_verify: bool = False
     # A trusted grant generation including scope, data and permission revisions.
     # Static applications may omit this. Dynamic sources must check inside invoke too.
     authorize: Callable[[], str | None] = field(default=_static, repr=False)
@@ -171,6 +173,7 @@ class Tool:
             or not callable(self.authorize)
             or type(self.policy) is not Policy
             or type(self.read_only) is not bool
+            or type(self.requires_verify) is not bool
         ):
             raise ValueError("invalid tool")
         _number(self.timeout_s, 0, seconds=True)

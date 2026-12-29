@@ -26,8 +26,9 @@ from agentx.study_tools import Empty, EvidenceRef, PriorResearch
 pytestmark = pytest.mark.asyncio
 
 
+@pytest.mark.parametrize("active", [False, True])
 @pytest.mark.parametrize("revoke", [False, True])
-async def test_fixed_experience_reverified_in_fresh_adapter(revoke):
+async def test_fixed_experience_reverified_in_fresh_adapter(revoke, active):
     async with memory_db() as sessions, Observability(stream=StringIO()) as obs:
         sources = Sources(CASE, notes=NOTES)
         memory = Memory(SQLStore(sessions), sources, obs, OWNER)
@@ -35,39 +36,66 @@ async def test_fixed_experience_reverified_in_fresh_adapter(revoke):
         await memory.write(command("propose", refs=(ref,), content=LESSON))
         await memory.write(command("approve", 1))
         db = Local()
-        model = Script(ASK)
+        search = action("tools", calls=[("search_memory", {"question": "索引未命中"})])
+        model = Script(search, ASK) if active else Script(ASK)
 
         def setup():
             app = Experiences(memory, SLOT.scene, "sample")
             task = Task(
                 "memo",
                 "索引未命中",
-                (),
-                recall=app.recall,
+                ("search_memory",) if active else (),
+                recall=None if active else app.recall,
                 verify=partial(app.verify_pinned, topics=(SLOT.topic,)),
                 require_refs=True,
             )
-            return model.host(db, obs=obs, resolve=lambda rid: (task,)), task
+            return model.host(db, obs=obs, tool=app.tool(), resolve=lambda rid: (task,)), task
 
         first, task = setup()
         rid = await first.submit((task,))
         assert (await first.recover(rid))["status"] == "waiting_human"
-        [hit] = model.inputs[0]["items"]
+        [hit] = model.inputs[-1]["items"]
         assert LESSON.limits in hit["summary"]
         model.script.append(action(answer="method only", refs=[hit["ref"]]))
         fresh, _ = setup()
         [q] = await fresh.pending(rid)
+        if revoke:
+            sources.revoked.add("guide")
+            with pytest.raises(PermissionError):
+                await fresh.pending(rid)
+            with pytest.raises(PermissionError):
+                await fresh.respond(rid, q["request_id"], answer="closing")
+            sources.revoked.remove("guide")
         await fresh.respond(rid, q["request_id"], answer="closing")
         if revoke:
             sources.revoked.add("guide")
         status = await fresh.recover(rid)
         if revoke:
-            assert status["status"] == "failed" and len(model.calls) == 1
+            assert status["status"] == "failed" and len(model.calls) == 1 + int(active)
             with pytest.raises(PermissionError):
                 await fresh.get_result(rid)
         else:
-            assert status["status"] == "completed" and model.inputs[1]["items"] == [hit]
+            assert status["status"] == "completed" and model.inputs[-1]["items"] == [hit]
             assert len(await memory.history(SLOT)) == 2
+
+
+@pytest.mark.parametrize("active", [False, True])
+async def test_dynamic_experience_requires_explicit_verifier(active):
+    async with memory_db() as sessions, Observability(stream=StringIO()) as obs:
+        app = Experiences(
+            Memory(SQLStore(sessions), Sources(CASE, notes=NOTES), obs, OWNER),
+            SLOT.scene,
+            "sample",
+        )
+        task = Task(
+            "memo",
+            "query",
+            ("search_memory",) if active else (),
+            recall=None if active else app.recall,
+        )
+        host = Script().host(Local(), obs=obs, tool=app.tool(), resolve=lambda rid: (task,))
+        with pytest.raises(ValueError, match="verif"):
+            await host.submit((task,))
 
 
 async def test_evidence_and_research_are_still_read_only_and_snapshot_pinned():

@@ -4,14 +4,22 @@ import asyncio
 from dataclasses import asdict
 from time import monotonic
 
-from agentx.llm import Request, fingerprint
+from agentx.llm import ModelError, Request, fingerprint
 from agentx.runtime.binding import Binding
 from agentx.runtime.budget import Exhausted
 from agentx.runtime.checkpoint import Busy, Checkpoint, Invocation, TaskState
 from agentx.runtime.contracts import Action, RetryableToolError, Task
 from agentx.runtime.lifecycle import call_once
 from agentx.runtime.receipts import Lookup, Receipt, Ticket, _ticket
-from agentx.runtime.settlement import Outcome, audit_late, inspect_receipt, receive, settle
+from agentx.runtime.settlement import (
+    Outcome,
+    agrees,
+    audit_late,
+    inspect_receipt,
+    items_of,
+    receive,
+    settle,
+)
 from agentx.runtime.store import InvalidCheckpoint
 from agentx.runtime.tools import _Prepared, prepare_batch
 from agentx.runtime.transitions import (
@@ -56,7 +64,7 @@ class Dispatcher:
             if call.stage == "unknown":
                 checked.add(call.call_id)
                 outcome = await self._query(state, call, run.deadline - monotonic())
-                await self._commit(state, call.ticket(rid), outcome)
+                await self._commit(state, call.ticket(rid), outcome, run.deadline)
                 return
             if call.stage != "received":
                 raise InvalidCheckpoint("unexpected dispatch state")
@@ -202,7 +210,6 @@ class Dispatcher:
         retry_of = await self.edit(rid, intent, epoch)
         # Network and user code execute only after durable intent. No blind retries,
         # even if a transport says it timed out before receiving any bytes.
-        await self._verify(run, work)
 
         def confirm(s: Checkpoint, n: int):
             # A process may have been suspended awaiting the intent's COMMIT.
@@ -220,13 +227,15 @@ class Dispatcher:
 
         before = monotonic()
         window = await self.edit(rid, confirm, epoch)
+        # The source might have changed while we waited for the row lock.
+        await self._verify(run, work)
         ready = self._current(state, t, ready)
         run.check()
         if monotonic() - before >= window:
             raise Busy("dispatch confirmation expired")
         outcome = await self._invoke(state, ticket, request, ready, run.deadline, retry_of)
         checked.add(cid)
-        await self._commit(state, ticket, outcome)
+        await self._commit(state, ticket, outcome, run.deadline)
 
     def _current(self, state, t, tool):
         task = self.host.restore(state)[t.task_id]
@@ -253,11 +262,12 @@ class Dispatcher:
         obs = self.host.obs
         token = _ticket.set(ticket)
         cap = tool.tool.timeout_s if tool else state.limits["model_timeout_s"]
+        end = min(monotonic() + cap, deadline)
         try:
             with obs.span(
                 f"runtime.{ticket.kind}", call_id=ticket.call_id, retry_of=retry_of
             ) as metrics:
-                async with asyncio.timeout(min(cap, deadline - monotonic())):
+                async with asyncio.timeout(end - monotonic()) as timer:
                     if tool:
                         items = await call_once(tool.tool.invoke(tool.params))
                         receipt = Receipt(ticket, items=items)
@@ -267,8 +277,15 @@ class Dispatcher:
                 outcome = self._inspect(state, ticket, receipt)
                 if outcome.usage:
                     metrics.input_tokens, metrics.output_tokens = outcome.usage
+                # A blocking adapter can return before the loop runs its timeout callback.
+                if timer.expired() or monotonic() >= end:
+                    return Outcome(outcome.usage, {"error": "timeout"})
                 return outcome
+        except ModelError as exc:
+            return Outcome(None, None, freeze=not tool and str(exc) == "overspend")
         except RetryableToolError:
+            if monotonic() >= end:
+                return Outcome(None, {"error": "timeout"})
             if tool:
                 return self._inspect(state, ticket, Receipt(ticket, error="retryable"))
             return Outcome(None, None)
@@ -282,19 +299,44 @@ class Dispatcher:
         if self.lookup is not None and remaining > 0:
             ticket = call.ticket(state.run_id)
             try:
-                async with asyncio.timeout(min(remaining, state.limits["model_timeout_s"])):
+                timeout = min(remaining, state.limits["model_timeout_s"])
+                end = monotonic() + timeout
+                async with asyncio.timeout(timeout) as timer:
                     receipt = await call_once(self.lookup(ticket))
+                if timer.expired() or monotonic() >= end:
+                    return Outcome(None, None)
                 return self._inspect(state, ticket, receipt)
             except Exception:
                 pass
         return Outcome(None, None)
 
-    async def _commit(self, state: Checkpoint, ticket: Ticket, outcome: Outcome):
+    async def _commit(
+        self, state: Checkpoint, ticket: Ticket, outcome: Outcome, deadline: float
+    ):
+        # Do not admit plaintext on the strength of the pre-dispatch grant.
+        # Source I/O happens here, before acquiring the row lock. The host must
+        # expose a cheap generation that changes on withdrawal while waiting.
+        keep = None
+        material = outcome.result is not None and "error" not in outcome.result
+        if material:
+            try:
+                async with asyncio.timeout(deadline - monotonic()):
+                    tasks = await self.host.verify_all(
+                        state, task_id=ticket.task_id, additions=items_of(outcome.result)
+                    )
+                    keep = self.host.fence(tasks)
+            except Exception:
+                pass
+
         def record(s: Checkpoint, n: int):
             c = s.invocation(ticket.call_id)
             if c.ticket(s.run_id) != ticket:
                 raise InvalidCheckpoint("unexpected ticket")
-            settle(s, c, outcome.usage, n)
+            valid = outcome if agrees(c, outcome) else Outcome(None, None)
+            if valid.freeze:
+                s.frozen = True
+                s.mark("usage.frozen")
+            settle(s, c, valid.usage, n)
             s.check_time(n)
             # A late invocation may settle usage. Only the current owner may
             # advance this task or turn material into another model decision.
@@ -304,9 +346,15 @@ class Dispatcher:
                 and n < s.lease_until_us
                 and c.stage in ("unknown", "sent")
             ):
-                receive(s, c, outcome, n)
+                if (
+                    valid.result is not None
+                    and material
+                    and (keep is None or s.binding != state.binding or not keep())
+                ):
+                    valid = Outcome(valid.usage, {"error": "permission"})
+                receive(s, c, valid, n)
             else:
-                audit_late(s, c, outcome)
+                audit_late(s, c, valid)
 
         await self.edit(state.run_id, record)
 
@@ -319,7 +367,11 @@ class Dispatcher:
             current = s.invocation(call.call_id)
             if current.ticket(s.run_id) != call.ticket(s.run_id):
                 raise InvalidCheckpoint("meter mismatch")
+            if not agrees(current, outcome):
+                return False
             changed = settle(s, current, outcome.usage, n)
+            if changed and outcome.result is not None and not current.result_digest:
+                current.metering_digest = fingerprint(outcome.result)
             s.check_time(n)
             return audit_late(s, current, outcome) or changed
 

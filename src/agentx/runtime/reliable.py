@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import asdict
 from functools import wraps
 
-from agentx.llm import Provider, encode, fingerprint
+from agentx.llm import ModelError, Provider, encode, fingerprint
 from agentx.observability import Observability
 from agentx.runtime.binding import Authority, Binding, Resolver
 from agentx.runtime.budget import Exhausted
@@ -198,7 +198,7 @@ class ReliableRuntime:
         state, now = await self._read(run_id)
         if state.active:
             return None
-        await self._host.verify_all(state, now)
+        await self._host.verify_all(state)
         return tuple(
             dict(
                 task_id=t.task_id,
@@ -248,7 +248,7 @@ class ReliableRuntime:
         state, now = await self._read(run_id)
         if not state.active or now >= state.deadline_us:
             return ()
-        await self._host.verify_all(state, now)
+        await self._host.verify_all(state)
         current, now = await self._read(run_id)
         if not current.active or now >= current.deadline_us:
             return ()
@@ -287,7 +287,7 @@ class ReliableRuntime:
         q = state.interaction(request_id)
         if q.status != "pending" or now >= q.expires_us:
             raise ValueError("not pending")
-        tasks = await self._host.verify_all(state, now)
+        tasks = await self._host.verify_all(state)
         if q.kind == "approval":
             if type(approved) is not bool or answer is not None:
                 raise ValueError("decision required")
@@ -300,7 +300,11 @@ class ReliableRuntime:
                 raise ValueError("clarification required")
             _text(answer, 4096)
 
+        valid = self._host.fence(tasks)
+
         def respond(current, at):
+            if current.binding != state.binding or not valid():
+                raise PermissionError("stale grant")
             asked = current.interaction(request_id)
             if (
                 not current.active
@@ -378,7 +382,7 @@ class ReliableRuntime:
             state.owned(epoch, now)
             try:
                 async with asyncio.timeout((state.deadline_us - now) / 1_000_000):
-                    tasks = await self._host.verify_all(state, now)
+                    tasks = await self._host.verify_all(state)
             except InvalidCheckpoint:
                 raise
             except (TimeoutError, Exhausted):
@@ -415,6 +419,8 @@ class ReliableRuntime:
 
             async def finish(status, reason):
                 def stop(s, n):
+                    if reason == "overspend":
+                        s.frozen = True
                     s.close_task(s.task(tid), status, reason, n)
                     s.mark("task." + status)
 
@@ -434,5 +440,10 @@ class ReliableRuntime:
                     await self._dispatch.advance(state, step, task, now, checked)
                 except Exhausted as error:
                     await finish("budget_exhausted", error.args[0])
+                except ModelError as error:
+                    raw = error.args[0] if error.args and type(error.args[0]) is str else ""
+                    code = ModelError(raw).args[0]
+                    limited = code in ("budget", "context", "overspend")
+                    await finish("budget_exhausted" if limited else "failed", code)
                 except PermissionError:
                     await finish("failed", "permission")

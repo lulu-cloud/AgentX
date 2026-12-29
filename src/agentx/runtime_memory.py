@@ -70,6 +70,7 @@ class Experiences:
             "按新问题查找可借鉴的方法、适用条件与反例。经验可以不用，不能作为本次事实。",
             Search,
             self._active,
+            requires_verify=True,
         )
 
     async def verify(self, items: tuple[Item, ...]) -> bool:

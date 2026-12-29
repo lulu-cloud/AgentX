@@ -3,7 +3,7 @@
 from dataclasses import asdict
 from time import monotonic
 
-from agentx.llm import Provider, Request, encode
+from agentx.llm import ModelError, Provider, Request, encode
 from agentx.runtime.budget import Exhausted
 from agentx.runtime.contracts import Item, Policy, Task, Tool, action_schema, checked_items
 from agentx.runtime.lifecycle import Run, Step
@@ -203,7 +203,10 @@ class WorkingMemory:
             "warning": "No new sources. Change approach or stop." if self.stalls >= 2 else "",
         }
         # Include the action schema and the escaping of the actual JSON text on the wire.
-        measure = getattr(provider, "input_size", None)
+        try:
+            measure = getattr(provider, "input_size", None)
+        except Exception:
+            raise ModelError("configuration") from None
 
         def payload() -> Request:
             return Request(
@@ -220,7 +223,12 @@ class WorkingMemory:
                 req = payload()
                 size = len(encode([req.instructions, req.data, req.schema]).encode())
                 if measure is not None:
-                    wire = measure(req)
+                    try:
+                        wire = measure(req)
+                    except ModelError:
+                        raise
+                    except Exception:
+                        raise ModelError("configuration") from None
                     if type(wire) is not int or wire <= 0:
                         raise Exhausted("context")
                     size = max(size, wire)
