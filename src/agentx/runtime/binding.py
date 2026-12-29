@@ -1,0 +1,164 @@
+"""Reassemble a fixed plan from trusted host capabilities and compare its seal."""
+
+from collections.abc import Callable
+from dataclasses import asdict
+from graphlib import TopologicalSorter
+from time import monotonic
+
+from agentx.llm import Provider, fingerprint
+from agentx.observability import Observability
+from agentx.runtime.checkpoint import Checkpoint, TaskState
+from agentx.runtime.context import _INSTRUCTIONS, WorkingMemory, grant
+from agentx.runtime.contracts import Item, Limits, Task, Tool, _text, action_schema
+from agentx.runtime.lifecycle import Run
+from agentx.runtime.work_state import definition, load_work
+
+type Resolver = Callable[[int], tuple[Task, ...]]
+type Authority = Callable[[], str | None]
+
+
+def _static(plan: dict) -> Task:
+    if plan["verify"] or plan["recall"]:
+        raise PermissionError("trusted task resolver required")
+    return Task(
+        plan["key"],
+        plan["goal"],
+        tuple(plan["tools"]),
+        scope=plan["scope"],
+        permissions=tuple(plan["permissions"]),
+        depends_on=tuple(plan["depends_on"]),
+        require_refs=plan["require_refs"],
+        initial=tuple(Item(**i) for i in plan["initial"]),
+    )
+
+
+class Binding:
+    def __init__(
+        self,
+        provider: Provider,
+        tools: tuple[Tool, ...],
+        scope: str,
+        operator: str,
+        revision: str,
+        authorize: Authority,
+        resolve: Resolver | None,
+        obs: Observability,
+    ):
+        for value in (scope, operator, revision, provider.name, provider.model):
+            _text(value)
+        if type(tools) is not tuple or any(type(t) is not Tool for t in tools):
+            raise ValueError("invalid registry")
+        self.tools = {t.name: t for t in tools}
+        if len(self.tools) != len(tools) or not callable(authorize):
+            raise ValueError("invalid registry")
+        self.provider, self.revision = provider, revision
+        self.scope = fingerprint([scope, operator])
+        self.operator = operator
+        self.authorize, self.resolve, self.obs = authorize, resolve, obs
+
+    def adapter(self):
+        return fingerprint([self.revision, self.provider.name, self.provider.model])
+
+    def authorized(self):
+        try:
+            stamp = self.authorize()
+            _text(stamp, 4096)
+            return stamp
+        except Exception:
+            pass
+        raise PermissionError("access denied")
+
+    def seal(self, tasks: tuple[Task, ...], limits: Limits):
+        if (
+            type(limits) is not Limits
+            or type(tasks) is not tuple
+            or not tasks
+            or any(type(t) is not Task for t in tasks)
+        ):
+            raise ValueError("invalid request")
+        if self.resolve is None and any(
+            t.recall is not None or t.verify is not None for t in tasks
+        ):
+            raise ValueError("dynamic tasks require a resolver")
+        if (validate := getattr(self.provider, "validate_limits", None)) is not None:
+            validate(limits)
+        graph = {t.key: t.depends_on for t in tasks}
+        if len(graph) != len(tasks) or any(
+            not self.tools.keys() >= set(t.tools) or not graph.keys() >= set(t.depends_on)
+            for t in tasks
+        ):
+            raise ValueError("invalid plan")
+        TopologicalSorter(graph).prepare()
+        capabilities = []
+        for task in tasks:
+            for key in task.tools:
+                tool = self.tools[key]
+                capabilities.append(
+                    [
+                        tool.describe(),
+                        tool.permission,
+                        tool.max_bytes,
+                        tool.cost_micros,
+                        tool.retries,
+                        tool.timeout_s,
+                        grant(tool, task),
+                    ]
+                )
+        return fingerprint(
+            [
+                self.scope,
+                self.revision,
+                self.authorized(),
+                self.provider.name,
+                self.provider.model,
+                _INSTRUCTIONS,
+                action_schema(),
+                asdict(limits),
+                [definition(t) for t in tasks],
+                capabilities,
+            ]
+        )
+
+    def restore(self, state: Checkpoint):
+        try:
+            tasks = (
+                self.resolve(state.run_id)
+                if self.resolve is not None
+                else tuple(_static(t.plan) for t in state.tasks)
+            )
+            if self.seal(tasks, Limits(**state.limits)) == state.binding and [
+                definition(t) for t in tasks
+            ] == [t.plan for t in state.tasks]:
+                return {t.task_id: task for t, task in zip(state.tasks, tasks, strict=True)}
+        except Exception:
+            pass
+        raise PermissionError("plan, capability or grant changed")
+
+    def local(self, state: Checkpoint, t: TaskState, task: Task, now: int):
+        # A temporary 5A context builder gets the original budget and absolute deadline.
+        # It never dispatches or controls the durable run.
+        run = Run(state.run_id, (task,), Limits(**state.limits), self.operator, self.obs)
+        run.ledger = state.ledger()
+        run.deadline = monotonic() + (state.deadline_us - now) / 1_000_000
+        step = run.steps[task.key]
+        step.task_id, step.attempt_id, step.iteration = t.task_id, t.attempt_id, t.iteration
+        work = WorkingMemory(task) if t.work is None else load_work(task, self.tools, t.work)
+        return run, step, work
+
+    async def verify_all(self, state: Checkpoint, now: int):
+        tasks = self.restore(state)
+        for t in state.tasks:
+            task = tasks[t.task_id]
+            work = (
+                WorkingMemory(task) if t.work is None else load_work(task, self.tools, t.work)
+            )
+            # Verify even the evidence of already-completed dependencies. A waiting
+            # run may contain drafts from before the last authority revision.
+            work.check_grants()
+            if work.task.verify is not None and (
+                await work.task.verify(tuple(work.items().values())) is not True
+            ):
+                raise PermissionError("unverified sources")
+            work.check_grants()
+        self.restore(state)
+        return tasks

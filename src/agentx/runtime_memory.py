@@ -81,6 +81,18 @@ class Experiences:
         if any(item.ref not in self._topics for item in items):
             return False
         topics = tuple(dict.fromkeys(self._topics[item.ref] for item in items))
+        return await self.verify_pinned(items, topics=topics)
+
+    async def verify_pinned(self, items: tuple[Item, ...], *, topics: tuple[str, ...]) -> bool:
+        """A fresh host can bind a fixed allowlist without reconstructing a rank cache.
+
+        Never derive the allowed topics from stored summaries or the model's request.
+        Exact authorized projections must match; omissions and supersessions fail closed.
+        """
+        if not items:
+            return True
+        if not topics:
+            return False
         result = await self.memory.recall(
             Query(
                 scene=self.scene,

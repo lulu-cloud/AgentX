@@ -10,7 +10,7 @@ from agentx.llm import ModelError, Provider
 from agentx.observability import Observability
 from agentx.runtime.budget import Exhausted
 from agentx.runtime.contracts import Limits, Task, Tool, _number, _text
-from agentx.runtime.executor import Executor
+from agentx.runtime.executor import Executor, TaskSlots
 from agentx.runtime.lifecycle import ACTIVE, Event, Question, Run, RunResult, Status
 
 _DEFAULTS = Limits()
@@ -132,17 +132,19 @@ class Runtime:
 
     async def _drive(self, run: Run, tasks: tuple[Task, ...]):
         run.driving = True
+        slots = TaskSlots(self._run_slots, self._task_slots)
         with self._obs.span("runtime.run", run_id=run.run_id):
             try:
                 run.check()
-                async with asyncio.timeout(run.deadline - monotonic()), self._run_slots:
+                async with asyncio.timeout(run.deadline - monotonic()):
+                    await slots.admit()
                     run.check()
                     run.status = Status.RUNNING
                     run.emit("run.started")
                     complete = {t.key: asyncio.Event() for t in tasks}
                     async with asyncio.TaskGroup() as group:
                         for task in tasks:
-                            group.create_task(self._schedule(run, task, complete))
+                            group.create_task(self._schedule(run, task, complete, slots))
                     run.check()
                 states = [s for s in run.steps.values() if s.status != Status.BLOCKED]
                 if not states or any(s.status in ACTIVE for s in states):
@@ -160,9 +162,13 @@ class Runtime:
             except Exception:
                 run.finish(Status.FAILED, "scheduler")
             finally:
+                # Covers cancellation after admission but before the first task starts.
+                slots.release_if_idle()
                 run.driving = False
 
-    async def _schedule(self, run: Run, task: Task, complete: dict[str, asyncio.Event]):
+    async def _schedule(
+        self, run: Run, task: Task, complete: dict[str, asyncio.Event], slots: TaskSlots
+    ):
         step = run.steps[task.key]
         try:
             for name in task.depends_on:
@@ -171,9 +177,7 @@ class Runtime:
                     run.finish_task(step, Status.BLOCKED, "dependency")
                     return
             run.emit("task.scheduled", step)
-            executor = Executor(
-                run, task, self._provider, self._tools, self._task_slots, self._tool_slots
-            )
+            executor = Executor(run, task, self._provider, self._tools, slots, self._tool_slots)
             await executor.execute()
         except Exhausted as error:
             run.finish_task(step, Status.EXHAUSTED, error.args[0])

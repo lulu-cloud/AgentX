@@ -82,6 +82,47 @@ async def _decide(run: Run, step: Step, provider: Provider, request: Request) ->
         )
 
 
+class TaskSlots:
+    """One run permit shared by its runnable tasks, including those queued for a task.
+
+    Always acquire in run -> task order. Multiple human answers can arrive together,
+    so only one coroutine may reacquire the shared permit. Releases never yield.
+    """
+
+    def __init__(self, runs: asyncio.Semaphore, tasks: asyncio.Semaphore):
+        self._runs = runs
+        self._tasks = tasks
+        self._gate = asyncio.Lock()
+        self._admitted = False
+        self._active = 0
+
+    async def admit(self):
+        if not self._admitted:
+            await self._runs.acquire()
+            self._admitted = True
+
+    def release_if_idle(self):
+        if self._admitted and not self._active:
+            self._admitted = False
+            self._runs.release()
+
+    async def acquire(self):
+        async with self._gate:
+            await self.admit()
+            self._active += 1
+        try:
+            await self._tasks.acquire()
+        except BaseException:
+            self._active -= 1
+            self.release_if_idle()
+            raise
+
+    def release(self):
+        self._tasks.release()
+        self._active -= 1
+        self.release_if_idle()
+
+
 class Executor:
     def __init__(
         self,
@@ -89,7 +130,7 @@ class Executor:
         task: Task,
         provider: Provider,
         tools: dict[str, Tool],
-        task_slots: asyncio.Semaphore,
+        task_slots: TaskSlots,
         tool_slots: asyncio.Semaphore,
     ):
         self.run = run
@@ -163,6 +204,7 @@ class Executor:
                 await self.dispatch.execute(action.calls, visible, self.ask)
                 run.check()
                 if work.stalls:
+                    run.emit("progress.diagnostic", step, reason=work.stall_reason)
                     run.emit(
                         "progress.stalled",
                         step,

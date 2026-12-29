@@ -1,0 +1,326 @@
+"""Split external work at durable boundaries. No store callback awaits an adapter."""
+
+import asyncio
+from dataclasses import asdict
+from time import monotonic
+
+from agentx.llm import Request, fingerprint
+from agentx.runtime.binding import Binding
+from agentx.runtime.budget import Exhausted
+from agentx.runtime.checkpoint import Busy, Checkpoint, Invocation, TaskState
+from agentx.runtime.contracts import Action, RetryableToolError, Task
+from agentx.runtime.lifecycle import call_once
+from agentx.runtime.receipts import Lookup, Receipt, Ticket, _ticket
+from agentx.runtime.settlement import Outcome, audit_late, inspect_receipt, receive, settle
+from agentx.runtime.store import InvalidCheckpoint
+from agentx.runtime.tools import _Prepared, prepare_batch
+from agentx.runtime.transitions import (
+    apply_result,
+    approved,
+    feedback,
+    prepare_tool,
+    use_response,
+)
+from agentx.runtime.work_state import dump_work
+
+
+class Dispatcher:
+    def __init__(self, host: Binding, edit, max_tools: int, lookup: Lookup | None):
+        self.host, self.edit, self.lookup = host, edit, lookup
+        self.tools = asyncio.Semaphore(max_tools)
+
+    async def advance(
+        self, state: Checkpoint, t: TaskState, task: Task, now: int, checked: set[int]
+    ):
+        """One runnable step of one task. The scheduler never overlaps sibling turns
+        of this same task. Independent tasks can race for the last reservation.
+        """
+        run, step, work = self.host.local(state, t, task, now)
+        rid, tid, epoch = state.run_id, t.task_id, state.epoch
+        await self._verify(run, work, step, first=not t.started_us)
+        if not t.started_us:
+
+            def start(s, n):
+                current = s.task(tid)
+                current.started_us, current.status, current.work = (
+                    n,
+                    "running",
+                    dump_work(work),
+                )
+                s.mark("task.started")
+
+            await self.edit(rid, start, epoch)
+            return
+        if t.current:
+            call = state.invocation(t.current)
+            if call.stage == "unknown":
+                checked.add(call.call_id)
+                outcome = await self._query(state, call, run.deadline - monotonic())
+                await self._commit(state, call.ticket(rid), outcome)
+                return
+            if call.stage != "received":
+                raise InvalidCheckpoint("unexpected dispatch state")
+            batch = []
+            if call.kind == "model" and not call.error:
+                action = Action.model_validate(call.result["action"])
+                batch = prepare_batch(
+                    task,
+                    self.host.tools,
+                    action.calls,
+                    t.visible,
+                    range(1, len(action.calls) + 1),
+                )
+
+            def apply(s, n):
+                apply_result(s, s.task(tid), work, self.host.tools, n, batch)
+
+            await self.edit(rid, apply, epoch)
+            return
+        if t.question and state.interaction(t.question).approved is not True:
+
+            def answer(s, n):
+                use_response(s, s.task(tid), work, n)
+
+            await self.edit(rid, answer, epoch)
+            return
+        if t.proposals and not t.ready():
+
+            def update(s, n):
+                feedback(s, s.task(tid), work, n)
+
+            await self.edit(rid, update, epoch)
+            return
+        if t.proposals:
+            async with self.tools:
+                auth = prepare_tool(task, self.host.tools, t)
+                await self._send(state, t, run, work, None, {}, auth, checked)
+            return
+        run.ledger.start_iteration()
+        step.iteration += 1
+        with run.obs.span("runtime.context"):
+            request, _, visible = work.request(
+                run,
+                step,
+                {key: self.host.tools[key] for key in task.tools},
+                self.host.provider,
+            )
+        await self._send(state, t, run, work, request, visible, None, checked)
+        return
+
+    @staticmethod
+    async def _verify(run, work, step=None, *, first=False):
+        try:
+            async with asyncio.timeout(run.deadline - monotonic()):
+                if first:
+                    # Freeze passive recall once. Verification is repeated, recall is not.
+                    await work.recall(run, step)
+                await work.verify(run)
+                return
+        except (TimeoutError, Exhausted):
+            raise Exhausted("time") from None
+        except Exception:
+            pass
+        raise PermissionError("source unavailable")
+
+    async def _send(
+        self,
+        state,
+        t,
+        run,
+        work,
+        request: Request | None,
+        visible: dict[str, str],
+        tool: _Prepared | None,
+        checked: set[int],
+    ):
+        rid, tid, epoch = state.run_id, t.task_id, state.epoch
+        key = tool.key if tool else fingerprint(asdict(request))
+        kind = "tool" if tool else "model"
+
+        def reserve(s: Checkpoint, n: int):
+            step = s.task(tid)
+            if step.current:
+                raise InvalidCheckpoint("outstanding call")
+            ledger = s.ledger()
+            cid = s.allocate()
+            retry = None
+            if tool:
+                p = step.ready()
+                approved(s, step, tool, n)
+                cost = tool.tool.cost_micros
+                retry = p.retry_of
+                ledger.check_tool(cost, retry is not None)
+                name = tool.tool.name
+            else:
+                ledger.start_iteration()
+                ledger.reserve(cid)
+                name, cost = self.host.provider.name, ledger.ceiling
+            c = Invocation(
+                call_id=cid,
+                task_id=tid,
+                attempt_id=step.attempt_id,
+                iteration=step.iteration + int(not tool),
+                kind=kind,
+                name=name,
+                operation=s.operation(step, step.ready().index if tool else None),
+                fingerprint=key,
+                retry_of=retry,
+                created_us=n,
+                reserved_tokens=0 if tool else ledger.limits.call_tokens,
+                reserved_micros=cost,
+                review_us=s.deadline_us,
+            )
+            s.calls.append(c)
+            step.current = c.call_id
+            s.mark(kind + ".prepared")
+            return c.ticket(rid)
+
+        ticket = await self.edit(rid, reserve, epoch)
+        cid = ticket.call_id
+        await self._verify(run, work)
+        ready = self._current(state, t, tool)
+        run.check()
+
+        def intent(s: Checkpoint, n: int):
+            step = s.task(tid)
+            c = s.invocation(cid)
+            if c.stage != "prepared" or step.current != cid or s.frozen:
+                raise InvalidCheckpoint("reservation mismatch")
+            c.sent_us, c.stage = n, "sent"
+            c.review_us = min(n + s.reconcile_us, s.deadline_us)
+            if ready:
+                approved(s, step, ready, n, consume=cid)
+                step.ready().call_id = cid
+                c.metered_us = n  # fixed dispatch fee
+            else:
+                step.work, step.visible = dump_work(work), visible
+                step.iteration += 1
+            step.status = "running"
+            s.mark(kind + ".sent")
+            return c.retry_of
+
+        retry_of = await self.edit(rid, intent, epoch)
+        # Network and user code execute only after durable intent. No blind retries,
+        # even if a transport says it timed out before receiving any bytes.
+        await self._verify(run, work)
+
+        def confirm(s: Checkpoint, n: int):
+            # A process may have been suspended awaiting the intent's COMMIT.
+            # Recheck the database generation, cancellation and approval at release.
+            c = s.invocation(cid)
+            if c.ticket(rid) != ticket or c.stage != "sent" or s.task(tid).current != cid:
+                raise InvalidCheckpoint("dispatch changed")
+            expiry = s.lease_until_us
+            if t.question:
+                q = s.interaction(t.question)
+                if q.call_id != cid or q.status != "consumed" or n >= q.expires_us:
+                    raise Exhausted("human_timeout")
+                expiry = min(expiry, q.expires_us)
+            return (expiry - n) / 1_000_000
+
+        before = monotonic()
+        window = await self.edit(rid, confirm, epoch)
+        ready = self._current(state, t, ready)
+        run.check()
+        if monotonic() - before >= window:
+            raise Busy("dispatch confirmation expired")
+        outcome = await self._invoke(state, ticket, request, ready, run.deadline, retry_of)
+        checked.add(cid)
+        await self._commit(state, ticket, outcome)
+
+    def _current(self, state, t, tool):
+        task = self.host.restore(state)[t.task_id]
+        if tool is not None:
+            fresh = prepare_tool(task, self.host.tools, t)
+            if fresh.key != tool.key or fresh.arguments != tool.arguments:
+                raise PermissionError("changed tool arguments")
+            return fresh
+        return None
+
+    def _inspect(self, state: Checkpoint, ticket: Ticket, receipt: Receipt | None):
+        try:
+            return inspect_receipt(
+                ticket,
+                receipt,
+                model=self.host.provider.model,
+                allow_unreported=state.limits["allow_unreported_model"],
+                tool=self.host.tools.get(ticket.name) if ticket.kind == "tool" else None,
+            )
+        except Exception:
+            return Outcome(None, None)
+
+    async def _invoke(self, state, ticket, request, tool, deadline, retry_of):
+        obs = self.host.obs
+        token = _ticket.set(ticket)
+        cap = tool.tool.timeout_s if tool else state.limits["model_timeout_s"]
+        try:
+            with obs.span(
+                f"runtime.{ticket.kind}", call_id=ticket.call_id, retry_of=retry_of
+            ) as metrics:
+                async with asyncio.timeout(min(cap, deadline - monotonic())):
+                    if tool:
+                        items = await call_once(tool.tool.invoke(tool.params))
+                        receipt = Receipt(ticket, items=items)
+                    else:
+                        reply = await call_once(self.host.provider.generate(request))
+                        receipt = Receipt(ticket, reply=reply)
+                outcome = self._inspect(state, ticket, receipt)
+                if outcome.usage:
+                    metrics.input_tokens, metrics.output_tokens = outcome.usage
+                return outcome
+        except RetryableToolError:
+            if tool:
+                return self._inspect(state, ticket, Receipt(ticket, error="retryable"))
+            return Outcome(None, None)
+        except Exception:
+            # Silence is not authoritative failure. Lookup is the only safe next action.
+            return Outcome(None, None)
+        finally:
+            _ticket.reset(token)
+
+    async def _query(self, state, call, remaining):
+        if self.lookup is not None and remaining > 0:
+            ticket = call.ticket(state.run_id)
+            try:
+                async with asyncio.timeout(min(remaining, state.limits["model_timeout_s"])):
+                    receipt = await call_once(self.lookup(ticket))
+                return self._inspect(state, ticket, receipt)
+            except Exception:
+                pass
+        return Outcome(None, None)
+
+    async def _commit(self, state: Checkpoint, ticket: Ticket, outcome: Outcome):
+        def record(s: Checkpoint, n: int):
+            c = s.invocation(ticket.call_id)
+            if c.ticket(s.run_id) != ticket:
+                raise InvalidCheckpoint("unexpected ticket")
+            settle(s, c, outcome.usage, n)
+            s.check_time(n)
+            # A late invocation may settle usage. Only the current owner may
+            # advance this task or turn material into another model decision.
+            if (
+                s.active
+                and state.epoch == s.epoch
+                and n < s.lease_until_us
+                and c.stage in ("unknown", "sent")
+            ):
+                receive(s, c, outcome, n)
+            else:
+                audit_late(s, c, outcome)
+
+        await self.edit(state.run_id, record)
+
+    async def meter(self, state: Checkpoint, call: Invocation):
+        outcome = await self._query(state, call, state.limits["model_timeout_s"])
+        if not outcome.usage and outcome.result is None:
+            return False
+
+        def apply(s: Checkpoint, n: int):
+            current = s.invocation(call.call_id)
+            if current.ticket(s.run_id) != call.ticket(s.run_id):
+                raise InvalidCheckpoint("meter mismatch")
+            changed = settle(s, current, outcome.usage, n)
+            s.check_time(n)
+            return audit_late(s, current, outcome) or changed
+
+        return await self.edit(state.run_id, apply)

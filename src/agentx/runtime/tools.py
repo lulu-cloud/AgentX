@@ -1,6 +1,7 @@
 """Validate a proposal, optionally ask, then dispatch under the current grant and budget."""
 
 import asyncio
+from collections.abc import Iterable
 from dataclasses import dataclass
 from time import monotonic
 
@@ -14,6 +15,7 @@ from agentx.runtime.contracts import (
     Item,
     Policy,
     RetryableToolError,
+    Task,
     Tool,
     checked_items,
 )
@@ -109,6 +111,75 @@ class _Receipt:
         )
 
 
+def _prepare(
+    task: Task,
+    tools: dict[str, Tool],
+    call: Call,
+    visible: dict[str, str],
+    batch: bool,
+    call_id: int,
+) -> _Prepared | _Receipt:
+    tool = tools.get(call.name)
+    if tool is None or call.name not in task.tools or call.name not in visible:
+        return _Receipt(call_id, "", "not_available", fingerprint(["not_available", ""]))
+    revision = visible[call.name]
+    if not revision or grant(tool, task) != revision:
+        return _Receipt(call_id, tool.name, "denied", fingerprint(["denied", tool.name]))
+    if batch and (tool.policy is not Policy.ALLOW or not tool.read_only):
+        return _Receipt(
+            call_id, tool.name, "single_required", fingerprint(["single_required", tool.name])
+        )
+    try:
+        return _parse(tool, call, task.scope, revision, call_id)
+    except Exception:
+        # Distinguish changing invalid inputs without storing or echoing the bad values.
+        try:
+            key = fingerprint(["invalid_arguments", tool.name, decode(call.arguments)])
+        except Exception:
+            key = fingerprint(["invalid_arguments", tool.name, call.arguments])
+        return _Receipt(call_id, tool.name, "invalid_arguments", key)
+
+
+def prepare_batch(
+    task: Task,
+    tools: dict[str, Tool],
+    calls: list[Call],
+    visible: dict[str, str],
+    call_ids: Iterable[int],
+) -> list[_Prepared | _Receipt]:
+    """Both gateways use the same checks, including deduplication after defaults."""
+    seen = set()
+    batch = []
+    ids = iter(call_ids)
+    for call in calls:
+        entry = _prepare(task, tools, call, visible, len(calls) > 1, next(ids))
+        if isinstance(entry, _Prepared):
+            if entry.key in seen:
+                entry = _Receipt(entry.call_id, entry.tool.name, "duplicate", entry.key)
+            seen.add(entry.key)
+        batch.append(entry)
+    return batch
+
+
+def revalidate(task: Task, proposal: _Prepared, call_id: int) -> _Prepared | None:
+    tool = proposal.tool
+    current = grant(tool, task)
+    if not current or current != proposal.revision or tool.name not in task.tools:
+        return None
+    try:
+        ready = _parse(tool, proposal.source, task.scope, current, call_id)
+        if (
+            ready.key == proposal.key
+            and ready.arguments == proposal.arguments
+            and encode(_public(proposal.params)) == ready.arguments
+            and encode(_public(ready.params)) == ready.arguments
+        ):
+            return ready
+    except Exception:
+        pass
+    return None
+
+
 class ToolExecutor:
     def __init__(
         self,
@@ -125,37 +196,22 @@ class ToolExecutor:
         self.tools = tools
         self.slots = slots
 
-    def _reject(self, call_id, code, name="", key=""):
+    def _reject(self, receipt: _Receipt):
         self.run.emit(
-            "tool.rejected", self.step, call_id=call_id, tool=name, reason=code, fingerprint=key
+            "tool.rejected",
+            self.step,
+            call_id=receipt.call_id,
+            tool=receipt.name,
+            reason=receipt.status,
+            fingerprint=receipt.key
+            if receipt.status in {"duplicate", "approval_declined", "stale_or_denied"}
+            else "",
         )
-        return _Receipt(call_id, name, code, key or fingerprint([code, name]))
-
-    def _prepare(self, call: Call, visible: dict[str, str], batch: bool):
-        call_id = next(self.run.ids)
-        tool = self.tools.get(call.name)
-        if tool is None or call.name not in visible:
-            return self._reject(call_id, "not_available")
-        revision = visible[call.name]
-        if grant(tool, self.task) != revision:
-            return self._reject(call_id, "denied", tool.name)
-        if batch and (tool.policy is not Policy.ALLOW or not tool.read_only):
-            return self._reject(call_id, "single_required", tool.name)
-        try:
-            return _parse(tool, call, self.task.scope, revision, call_id)
-        except Exception:
-            return self._reject(call_id, "invalid_arguments", tool.name)
+        return receipt
 
     async def execute(self, calls: list[Call], visible: dict[str, str], ask):
-        batch = [self._prepare(c, visible, len(calls) > 1) for c in calls]
-        seen = set()
-        for i, entry in enumerate(batch):
-            if isinstance(entry, _Prepared):
-                if entry.key in seen:
-                    batch[i] = self._reject(
-                        entry.call_id, "duplicate", entry.tool.name, entry.key
-                    )
-                seen.add(entry.key)
+        batch = prepare_batch(self.task, self.tools, calls, visible, self.run.ids)
+        expires = None
         # Admissions and budget checks are repeated *after* the human wait.
         if (
             len(batch) == 1
@@ -163,6 +219,7 @@ class ToolExecutor:
             and (p.tool.policy is Policy.REQUIRE_APPROVAL)
         ):
             self.run.ledger.check_tool(p.tool.cost_micros, False)
+            expires = monotonic() + self.run.limits.human_timeout_s
             approved = await ask(
                 "approval",
                 question=p.tool.description,
@@ -175,14 +232,17 @@ class ToolExecutor:
                 call_id=p.call_id,
             )
             if approved is not True:
-                batch[0] = self._reject(p.call_id, "approval_declined", p.tool.name, p.key)
+                batch[0] = _Receipt(p.call_id, p.tool.name, "approval_declined", p.key)
+        for entry in batch:
+            if isinstance(entry, _Receipt):
+                self._reject(entry)
 
         # asyncio.gather alone propagates the first exception while siblings keep running.
         # Drain all dispatched calls before handing a terminal task to the scheduler.
         async def process(entry):
             if isinstance(entry, _Receipt):
                 return entry
-            return await self._invoke(entry)
+            return await self._invoke(entry, expires)
 
         results = await asyncio.gather(*(process(p) for p in batch), return_exceptions=True)
         for result in results:
@@ -194,7 +254,7 @@ class ToolExecutor:
             tuple(r.key for r in results),
         )
 
-    async def _invoke(self, proposal: _Prepared) -> _Receipt:
+    async def _invoke(self, proposal: _Prepared, expires: float | None) -> _Receipt:
         tool = proposal.tool
         run = self.run
         previous = None
@@ -203,21 +263,15 @@ class ToolExecutor:
             async with self.slots:
                 await self.work.verify(run)
                 # Never rely on an earlier check across a slot or human wait.
-                current = grant(tool, self.task)
-                try:
-                    ready = _parse(tool, proposal.source, self.task.scope, current, call_id)
-                except Exception:
-                    ready = None
-                if (
-                    not current
-                    or not ready
-                    or ready.key != proposal.key
-                    or ready.arguments != proposal.arguments
-                    or encode(_public(proposal.params)) != ready.arguments
-                    or encode(_public(ready.params)) != ready.arguments
-                ):
-                    return self._reject(call_id, "stale_or_denied", tool.name, proposal.key)
+                ready = revalidate(self.task, proposal, call_id)
+                if not ready:
+                    return self._reject(
+                        _Receipt(call_id, tool.name, "stale_or_denied", proposal.key)
+                    )
                 run.check()
+                # An on-time reply can still expire in a run, task or tool queue.
+                if expires is not None and monotonic() >= expires:
+                    raise Exhausted("human_timeout")
                 run.ledger.tool(tool.cost_micros, bool(attempt))
                 result = await self._once(ready, previous)
                 if result.status != "retryable" or attempt == tool.retries:

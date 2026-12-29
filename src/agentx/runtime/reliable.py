@@ -1,0 +1,438 @@
+"""Durable entry point. The host explicitly drives or resumes a bounded fixed plan."""
+
+import asyncio
+import secrets
+from collections.abc import Callable
+from dataclasses import asdict
+from functools import wraps
+
+from agentx.llm import Provider, encode, fingerprint
+from agentx.observability import Observability
+from agentx.runtime.binding import Authority, Binding, Resolver
+from agentx.runtime.budget import Exhausted
+from agentx.runtime.checkpoint import OPEN, Busy, Checkpoint, TaskState, micros
+from agentx.runtime.contracts import Limits, Task, Tool, _number, _text
+from agentx.runtime.dispatch import Dispatcher
+from agentx.runtime.receipts import Lookup
+from agentx.runtime.store import MAX_BYTES, InvalidCheckpoint, RunStore
+from agentx.runtime.transitions import prepare_tool
+from agentx.runtime.work_state import definition
+
+_DEFAULTS = Limits()
+
+
+class _Stopped(Exception):
+    """A terminal transition won, including the deadline check in our own transaction."""
+
+
+def _work(state: Checkpoint, now: int, checked: set[int]) -> list[TaskState]:
+    done = {t.plan["key"]: t for t in state.tasks}
+    ready = []
+    for t in state.tasks:
+        if t.status not in OPEN:
+            continue
+        if t.question:
+            q = state.interaction(t.question)
+            if q.status == "pending" and now < q.expires_us:
+                continue
+        if t.status == "waiting_receipt" and t.current in checked:
+            continue
+        if all(done[k].status not in OPEN for k in t.plan["depends_on"]):
+            ready.append(t)
+    return ready
+
+
+def _park_or_finish(state: Checkpoint, now: int, checked: set[int]) -> bool:
+    # An answer can race with the unlocked scheduler read. Recheck under the same lock
+    # that hands the lease back; never clear a freshly answered question here.
+    if _work(state, now, checked):
+        return False
+    steps = [t for t in state.tasks if t.status != "blocked"]
+    statuses = {t.status for t in steps}
+    if statuses & OPEN:
+        state.lease_until_us = 0
+        state.status = "waiting_receipt" if "waiting_receipt" in statuses else "waiting_human"
+        state.mark("run.parked")
+    elif len(statuses) == 1:
+        state.close(steps[0].status, steps[0].reason, now)
+    elif "completed" in statuses:
+        state.close("partial", "incomplete_tasks", now)
+    else:
+        state.close("failed", "multiple_stops", now)
+    return True
+
+
+class ReliableRuntime:
+    """Trusted one-loop host, scoped to one authenticated principal and partition.
+
+    submit persists, recover drives until parked or terminal. An unconfirmed write
+    propagates StoreError: inspect the same run id, never replace it with a new run.
+    """
+
+    def __init__(
+        self,
+        provider: Provider,
+        tools: tuple[Tool, ...],
+        *,
+        store: RunStore,
+        scope: str,
+        operator: str,
+        revision: str,
+        authorize: Authority,
+        resolve: Resolver | None = None,
+        lookup: Lookup | None = None,
+        obs: Observability | None = None,
+        max_runs: int = 1,
+        max_tasks: int = 4,
+        max_tools: int = 4,
+        lease_s: float = 15.0,
+        reconcile_s: float = 300.0,
+    ):
+        for cap in (max_runs, max_tasks, max_tools):
+            _number(cap)
+        for seconds in (lease_s, reconcile_s):
+            _number(seconds, 0, seconds=True)
+        if lease_s < 0.1:
+            raise ValueError("lease too short")
+        self._host = Binding(
+            provider,
+            tools,
+            scope,
+            operator,
+            revision,
+            authorize,
+            resolve,
+            obs if obs is not None else Observability(),
+        )
+        self._scope, self._store = self._host.scope, store
+        self._runs, self._tasks = asyncio.Semaphore(max_runs), asyncio.Semaphore(max_tasks)
+        self._lease, self._review = micros(lease_s), micros(reconcile_s)
+        self._dispatch = Dispatcher(self._host, self._edit, max_tools, lookup)
+
+    async def submit(
+        self, tasks: tuple[Task, ...], *, limits: Limits = _DEFAULTS, run_id: int | None = None
+    ) -> int:
+        binding = self._host.seal(tasks, limits)
+        if run_id is None:
+            run_id = secrets.randbits(63) or 1
+        if type(run_id) is not int or not 0 < run_id < 1 << 63:
+            raise ValueError("invalid identity")
+        steps = [
+            TaskState(task_id=2 * i + 1, attempt_id=2 * i + 2, plan=definition(t))
+            for i, t in enumerate(tasks)
+        ]
+
+        def build(now):
+            raw = Checkpoint(
+                format_version="agentx.run/1",
+                scope=self._scope,
+                run_id=run_id,
+                binding=binding,
+                adapter=self._host.adapter(),
+                limits=asdict(limits),
+                tasks=steps,
+                created_us=now,
+                deadline_us=now + micros(limits.timeout_s),
+                reconcile_us=self._review,
+                sequence=2 * len(tasks),
+            ).model_dump(mode="json")
+            if len(encode(raw).encode()) > MAX_BYTES // 2:
+                raise ValueError("oversized plan")
+            return raw
+
+        await self._store.create(self._scope, run_id, build)
+        return run_id
+
+    async def _read(self, rid: int):
+        data, now = await self._store.read(self._scope, rid)
+        return Checkpoint.load(data, self._scope, rid), now
+
+    async def _edit[T](
+        self, rid: int, action: Callable[[Checkpoint, int], T], epoch: int | None = None
+    ) -> T:
+        @wraps(action)
+        def apply(raw, now):
+            state = Checkpoint.load(raw, self._scope, rid)
+            if epoch is not None:
+                if not state.active:
+                    return _Stopped
+                state.check_time(now)
+                if not state.active:
+                    raw.update(state.model_dump(mode="json"))
+                    return _Stopped
+                state.owned(epoch, now)
+            result = action(state, now)
+            out = state.model_dump(mode="json")
+            # Protect capacity for terminal flags and late metering. Do not discard
+            # trustworthy usage if the just-received material would overflow the row.
+            if state.active and len(encode(out).encode()) > MAX_BYTES - 65536:
+                previous = Checkpoint.load(raw, self._scope, rid)
+                if state.checkpoint in ("model.received", "tool.received"):
+                    for c in state.calls:
+                        if (
+                            c.stage == "received"
+                            and previous.invocation(c.call_id).stage != "received"
+                        ):
+                            c.error = "checkpoint_size"
+                            c.result = {"error": c.error}
+                            c.result_digest = fingerprint(c.result)
+                elif state.checkpoint != "usage.settled":
+                    state = previous
+                state.close("budget_exhausted", "checkpoint_size", now)
+                out, result = state.model_dump(mode="json"), _Stopped
+            raw.update(out)
+            return result
+
+        result = await self._store.change(self._scope, rid, apply)
+        if result is _Stopped:
+            raise _Stopped
+        return result
+
+    async def get_status(self, run_id: int):
+        self._host.authorized()
+        state, now = await self._read(run_id)
+        return state.view(now)
+
+    async def get_result(self, run_id: int):
+        self._host.authorized()
+        state, now = await self._read(run_id)
+        if state.active:
+            return None
+        await self._host.verify_all(state, now)
+        return tuple(
+            dict(
+                task_id=t.task_id,
+                attempt_id=t.attempt_id,
+                status=t.status,
+                reason=t.reason,
+                answer=t.answer,
+                refs=list(t.refs),
+            )
+            for t in state.tasks
+        )
+
+    async def list_recoverable_runs(self, *, after=0, limit=100):
+        self._host.authorized()
+        return await self._store.discover(self._scope, after=after, limit=limit)
+
+    async def list_unsettled_runs(self, *, after=0, limit=100):
+        self._host.authorized()
+        return await self._store.discover(self._scope, after=after, limit=limit, unsettled=True)
+
+    async def cancel(self, run_id: int) -> bool:
+        self._host.authorized()
+
+        def cancel(state, now):
+            if not state.active:
+                return False
+            state.close("cancelled", "cancelled", now)
+            return True
+
+        return await self._edit(run_id, cancel)
+
+    async def reconcile(self, run_id: int, call_id: int) -> bool:
+        """Only approved lookup adapters can meter. This endpoint never resumes work."""
+        self._host.authorized()
+        state, _ = await self._read(run_id)
+        if type(call_id) is not int or not any(c.call_id == call_id for c in state.calls):
+            raise ValueError("unknown call")
+        call = state.invocation(call_id)
+        if state.adapter != self._host.adapter():
+            raise PermissionError("different receipt adapter")
+        if not call.owed or (state.active and call.metered_us):
+            return False
+        return await self._dispatch.meter(state, call)
+
+    async def pending(self, run_id: int):
+        self._host.authorized()
+        state, now = await self._read(run_id)
+        if not state.active or now >= state.deadline_us:
+            return ()
+        await self._host.verify_all(state, now)
+        current, now = await self._read(run_id)
+        if not current.active or now >= current.deadline_us:
+            return ()
+        self._host.restore(current)
+        result = []
+        for q in state.humans:
+            if q != current.interaction(q.request_id):
+                continue
+            if q.status != "pending" or now >= q.expires_us:
+                continue
+            result.append(
+                q.model_dump(
+                    exclude={
+                        "grant",
+                        "binding",
+                        "responded_by",
+                        "approved",
+                        "answer",
+                    }
+                )
+            )
+        return tuple(result)
+
+    async def respond(
+        self,
+        run_id: int,
+        request_id: int,
+        *,
+        approved: bool | None = None,
+        answer: str | None = None,
+    ):
+        self._host.authorized()
+        if type(request_id) is not int:
+            raise ValueError("not pending")
+        state, now = await self._read(run_id)
+        q = state.interaction(request_id)
+        if q.status != "pending" or now >= q.expires_us:
+            raise ValueError("not pending")
+        tasks = await self._host.verify_all(state, now)
+        if q.kind == "approval":
+            if type(approved) is not bool or answer is not None:
+                raise ValueError("decision required")
+            step = state.task(q.task_id)
+            ready = prepare_tool(tasks[q.task_id], self._host.tools, step)
+            if ready.key != q.fingerprint or ready.arguments != q.arguments:
+                raise PermissionError("stale approval")
+        else:
+            if approved is not None:
+                raise ValueError("clarification required")
+            _text(answer, 4096)
+
+        def respond(current, at):
+            asked = current.interaction(request_id)
+            if (
+                not current.active
+                or asked != q
+                or asked.status != "pending"
+                or at >= asked.expires_us
+            ):
+                raise ValueError("not pending")
+            asked.status = "answered"
+            asked.responded_us, asked.responded_by = at, self._host.operator
+            asked.approved, asked.answer = approved, answer
+            current.mark("human.responded")
+
+        with self._host.obs.span(
+            "runtime.human", run_id=run_id, task_id=q.task_id, attempt_id=q.attempt_id
+        ):
+            await self._edit(run_id, respond)
+
+    def _claim(self, state: Checkpoint, now: int):
+        if not state.active:
+            return None
+        if state.lease_until_us > now:
+            raise Busy("active lease")
+        for t in state.tasks:
+            state.detach(t)
+        state.check_time(now)
+        if not state.active:
+            return None
+        state.epoch += 1
+        state.lease_until_us = min(state.deadline_us, now + self._lease)
+        state.status = "running"
+        state.mark("run.claimed")
+        return state.epoch
+
+    async def _keep(self, rid: int, epoch: int, done: asyncio.Event):
+        def renew(state, now):
+            state.lease_until_us = min(state.deadline_us, now + self._lease)
+
+        while not done.is_set():
+            try:
+                await asyncio.wait_for(done.wait(), self._lease / 3_000_000)
+            except TimeoutError:
+                try:
+                    await self._edit(rid, renew, epoch)
+                except (_Stopped, Busy):
+                    return
+
+    async def recover(self, run_id: int):
+        """An explicit scheduling pass. Parked runs have no job, heartbeat or live future."""
+        async with self._runs:
+            self._host.authorized()
+            epoch = await self._edit(run_id, self._claim)
+            if epoch is not None:
+                with self._host.obs.span("runtime.run", run_id=run_id):
+                    done = asyncio.Event()
+                    pulse = asyncio.create_task(self._keep(run_id, epoch, done))
+                    try:
+                        await self._drive(run_id, epoch)
+                    except _Stopped:
+                        pass
+                    finally:
+                        done.set()
+                        await pulse
+            return await self.get_status(run_id)
+
+    async def _drive(self, rid, epoch):
+        checked: set[int] = set()
+        while True:
+            state, now = await self._read(rid)
+            if not state.active:
+                return
+            if now >= state.deadline_us:
+                await self._edit(rid, lambda s, n: s.check_time(n))
+                return
+            state.owned(epoch, now)
+            try:
+                async with asyncio.timeout((state.deadline_us - now) / 1_000_000):
+                    tasks = await self._host.verify_all(state, now)
+            except InvalidCheckpoint:
+                raise
+            except (TimeoutError, Exhausted):
+                await self._edit(
+                    rid, lambda s, n: s.close("budget_exhausted", "time", n), epoch
+                )
+                return
+            except Exception:
+                await self._edit(rid, lambda s, n: s.close("failed", "permission", n), epoch)
+                return
+            ready = _work(state, now, checked)
+            if not ready:
+                if await self._edit(rid, lambda s, n: _park_or_finish(s, n, checked), epoch):
+                    return
+                continue
+            results = await asyncio.gather(
+                *(
+                    self._advance(rid, t.task_id, epoch, tasks[t.task_id], checked)
+                    for t in ready
+                ),
+                return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+
+    async def _advance(self, rid, tid, epoch, task, checked):
+        async with self._tasks:
+            state, now = await self._read(rid)
+            if not state.active:
+                return
+            state.owned(epoch, now)
+            step = state.task(tid)
+
+            async def finish(status, reason):
+                def stop(s, n):
+                    s.close_task(s.task(tid), status, reason, n)
+                    s.mark("task." + status)
+
+                await self._edit(rid, stop, epoch)
+
+            if any(
+                t.plan["key"] in task.depends_on and t.status != "completed"
+                for t in state.tasks
+            ):
+                await finish("blocked", "dependency")
+                return
+            if step.question and now >= state.interaction(step.question).expires_us:
+                await finish("budget_exhausted", "human_timeout")
+                return
+            with self._host.obs.span("runtime.task", task_id=tid, attempt_id=step.attempt_id):
+                try:
+                    await self._dispatch.advance(state, step, task, now, checked)
+                except Exhausted as error:
+                    await finish("budget_exhausted", error.args[0])
+                except PermissionError:
+                    await finish("failed", "permission")

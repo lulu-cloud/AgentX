@@ -177,7 +177,27 @@ flowchart TD
     V -->|完成或缺信息| U[检查引用并返回候选]
 ```
 
-[代码入口](../src/agentx/runtime/gateway.py)通过 [Provider](../src/agentx/llm.py) 调用外部适配器。[工具注册](../src/agentx/runtime/contracts.py)使用严格参数类型、授权代次、策略和资源上限。业务应用层才认识[研究材料](../src/agentx/study_tools.py)和[经验检索](../src/agentx/runtime_memory.py)。运行状态和人工等待均在内存内。`watch` 的事件只用于通知，真实状态、授权、费用与候选由程序独立掌握。进程丢失后的恢复、可靠账本与迟到回执仍按下文的目标约束，交由 Phase 5B 验证。
+[代码入口](../src/agentx/runtime/gateway.py)通过 [Provider](../src/agentx/llm.py) 调用外部适配器。[工具注册](../src/agentx/runtime/contracts.py)使用严格参数类型、授权代次、策略和资源上限。业务应用层才认识[研究材料](../src/agentx/study_tools.py)和[经验检索](../src/agentx/runtime_memory.py)。运行状态和人工等待均在内存内。`watch` 的事件只用于通知，真实状态、授权、费用与候选由程序独立掌握。只剩人工等待时现在会释放活跃运行名额。跨进程执行使用下节的显式入口。
+
+## Phase 5B 的可靠执行路径
+
+[准备、发送与核对](../src/agentx/runtime/dispatch.py)按受信宿主给定的身份、任务和工具运行。应用调用 [ReliableRuntime](../src/agentx/runtime/reliable.py)，观察状态、应答、取消或恢复。通用层只依赖 [RunStore](../src/agentx/runtime/store.py)，SQL 适配器由应用注入。每轮从结构化记录重建 5A 的上下文。新 Trace 沿用运行和尝试身份。
+
+```mermaid
+flowchart LR
+    App[受信宿主] --> R[ReliableRuntime]
+    R --> S[RunStore]
+    SQL[SQLRunStore] -.实现.-> S
+    SQL --> Row[(MySQL runtime_runs)]
+    R --> C[工作记忆与输入重建]
+    C --> A[受控模型或工具]
+    A --> Q[直接返回或按原号查询]
+    Q --> R
+    App --> H[人工答复]
+    H --> R
+```
+
+[ADR 0013](adr/0013-reliable-runtime.md)限定了行级锁、代次、待办、预留和计量的边界。每个 Run 的当前状态、调用历史与审批同一行提交。等待答复或外部凭据时返回宿主，不需要为此保留连接、后台任务或调度名额。下次唤醒由宿主显式发起。详见[恢复与对账](RECOVERY.md)。
 
 ## 主动研究与被动复核的边界
 
@@ -276,7 +296,7 @@ COMMIT 发出后断连时，提交结果未知。恢复时用独立连接按原�
 
 ## 预算与中断恢复
 
-以下是完整验收目标。5A 只实现进程内预算、调用回执、有限重试与取消，真实模型实验另有本机名额记录。跨进程事务与恢复尚未实现。
+以下是完整验收目标。5A 只实现进程内预算、调用回执、有限重试与取消，真实模型实验另有本机名额记录。5B 在单库有界任务上实现了下述持久化与核对规则。未接管未来 Planner、Critic、领域发布或厂商实验总额度。
 
 **一项研究共用一份总预算。** Runtime 在规划前建立预算。规划、执行、审查、压缩、重试及记忆处理的模型和工具调用都须经过同一入口。轮次、工具次数、Token 和费用分别受限。重规划和恢复不重置余额。单次上下文窗口另算。
 

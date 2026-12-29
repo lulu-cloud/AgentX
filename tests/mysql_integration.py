@@ -7,7 +7,7 @@ import sys
 
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import exc, text
+from sqlalchemy import event, exc, text
 
 from agentx._evidence_example import SECOND, example_reader, fake, first_review, scripted
 from agentx.evidence.materials import Scope
@@ -17,10 +17,13 @@ from agentx.evidence_demo import run_demo
 from agentx.llm import Attempt, FakeModel, ModelError, Reply, encode
 from agentx.observability import Observability
 from agentx.persistence import DatabaseSettings, open_database
+from agentx.runtime.store import InvalidCheckpoint, RunExists, StoreError
+from agentx.runtime_sql import SQLRunStore
 
 EVIDENCE = ["evidence_assessments", "evidence_batches", "evidence_calls", "evidence_entries"]
 RESEARCH = ["research_calls", "research_versions"]
-BUSINESS = EVIDENCE + ["memory_calls", "memory_events"] + RESEARCH
+APPEND_ONLY = EVIDENCE + ["memory_calls", "memory_events"] + RESEARCH
+BUSINESS = APPEND_ONLY + ["runtime_runs"]
 
 
 @pytest.fixture(scope="module")
@@ -47,7 +50,8 @@ async def schema(app):
         expected = {
             "0002": EVIDENCE,
             "0003": EVIDENCE + RESEARCH,
-            "0004": BUSINESS,
+            "0004": APPEND_ONLY,
+            "0005": BUSINESS,
         }.get(versions[0] if versions else None, [])
         assert tables == ["alembic_version"] + expected
         return versions
@@ -82,7 +86,9 @@ def migration_history(app):
         ("upgrade", "0001"),
         ("upgrade", "0002"),
         ("upgrade", "0003"),
+        ("upgrade", "0004"),
         ("upgrade", "head"),
+        ("downgrade", "0004"),
         ("downgrade", "0003"),
         ("downgrade", "0002"),
         ("downgrade", "0001"),
@@ -106,16 +112,18 @@ def test_migrations_from_empty_schema(migration_history):
         ["0002"],
         ["0003"],
         ["0004"],
+        ["0005"],
+        ["0004"],
         ["0003"],
         ["0002"],
         ["0001"],
         [],
-        ["0004"],
+        ["0005"],
     ]
 
 
 def test_migration_refuses_drop_even_if_only_a_call_intent_exists(app, migration_history):
-    assert migration_history[-1] == ["0004"]
+    assert migration_history[-1] == ["0005"]
     isolated, env = migration_trial(app)
 
     async def seed():
@@ -189,6 +197,43 @@ def test_migration_refuses_drop_even_if_only_a_call_intent_exists(app, migration
     assert result.returncode and b"refusing to drop nonempty memory tables" in result.stderr
     assert asyncio.run(schema(isolated)) == ["0004"]
 
+    # Upgrade a previous head that already contains rows from all three owners.
+    subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        env=env,
+        check=True,
+        timeout=30,
+    )
+
+    async def preserve_and_checkpoint():
+        async with open_database(isolated) as sessions:
+            async with sessions.begin() as tx:
+                for table in ("evidence_calls", "research_calls", "memory_calls"):
+                    assert list(await tx.scalars(text(f"SELECT payload FROM {table}"))) == [
+                        "synthetic"
+                    ]
+            await SQLRunStore(sessions).create(
+                "a" * 64,
+                1,
+                lambda now: dict(scope="a" * 64, run_id=1, active=False, unsettled=True),
+            )
+
+    asyncio.run(preserve_and_checkpoint())
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", "downgrade", "0004"],
+        env=env,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode and b"refusing to drop nonempty runtime table" in result.stderr
+    assert asyncio.run(schema(isolated)) == ["0005"]
+
+    async def verify_retained():
+        async with open_database(isolated) as sessions:
+            assert await SQLRunStore(sessions).discover("a" * 64, unsettled=True) == (1,)
+
+    asyncio.run(verify_retained())
+
 
 @pytest.mark.asyncio
 async def test_invalid_login_is_rejected(app):
@@ -201,7 +246,7 @@ async def test_invalid_login_is_rejected(app):
 
 @pytest.mark.asyncio
 async def test_app_cannot_migrate(app, migration_history):
-    assert migration_history[-1] == ["0004"]
+    assert migration_history[-1] == ["0005"]
     async with open_database(app) as sessions:
         async with sessions.begin() as session:
             assert (await session.scalars(text("SHOW TABLES"))).all() == BUSINESS
@@ -213,13 +258,18 @@ async def test_app_cannot_migrate(app, migration_history):
             "ALTER TABLE alembic_version ADD COLUMN forbidden INT",
             "DROP TABLE alembic_version",
             *(f"DELETE FROM {name}" for name in BUSINESS),
-            *(f"UPDATE {name} SET payload='forbidden'" for name in BUSINESS),
+            *(f"UPDATE {name} SET payload='forbidden'" for name in APPEND_ONLY),
             *(f"ALTER TABLE {name} ADD COLUMN forbidden INT" for name in BUSINESS),
         ):
             with pytest.raises(exc.DBAPIError) as error:
                 async with sessions.begin() as session:
                     await session.execute(text(sql))
             assert error.value.orig.args[0] == 1142
+        for key in ("scope", "run_id"):
+            with pytest.raises(exc.DBAPIError) as error:
+                async with sessions.begin() as session:
+                    await session.execute(text(f"UPDATE runtime_runs SET {key}={key}"))
+            assert error.value.orig.args[0] == 1143
 
 
 @pytest.mark.asyncio
@@ -566,3 +616,165 @@ async def test_memory_uses_current_evidence_before_dispatch_and_receipt(app, whe
 
     async with open_database(app, pool_size=1, pool_timeout=1) as sessions:
         await withdrawal_window(sessions, when=when)
+
+
+def _initial(scope, run_id):
+    return lambda now: dict(
+        scope=scope,
+        run_id=run_id,
+        active=True,
+        unsettled=False,
+        created=now,
+        balance=1,
+        finding="仅为合成数据 🧭",
+    )
+
+
+@pytest.mark.asyncio
+async def test_runtime_scoped_keys_and_reconciliation_pages_survive_reopen(app):
+    a, b = "a" * 64, "b" * 64
+    async with open_database(app, pool_size=1) as sessions:
+        store = SQLRunStore(sessions)
+        for run_id in (3, 1, 2):
+            await store.create(a, run_id, _initial(a, run_id))
+        with pytest.raises(RunExists) as duplicate:
+            await store.create(a, 2, _initial(a, 2))
+        assert duplicate.value.__context__ is None
+        with pytest.raises(KeyError):
+            await store.read(b, 2)
+        with pytest.raises(KeyError):
+            await store.change(b, 2, lambda *_: pytest.fail("cross-scope edit"))
+        await store.create(b, 2, _initial(b, 2))
+        # Exercise utf8mb4 above the byte limit of an ordinary TEXT column.
+        await store.change(
+            a, 2, lambda doc, now: doc.update(active=False, unsettled=True, detail="🧭" * 18000)
+        )
+
+    async with open_database(app) as sessions:
+        store = SQLRunStore(sessions)
+        assert await store.discover(a, limit=1) == (1,)
+        assert await store.discover(a, after=1) == (3,)
+        assert await store.discover(a, after=3) == ()
+        assert await store.discover(a, unsettled=True) == (2,)
+        assert await store.discover(b) == (2,)
+        assert await store.discover(b, unsettled=True) == ()
+        row, now = await store.read(a, 2)
+        assert type(now) is int and now >= row["created"] > 1_600_000_000_000_000
+        assert row["finding"] == "仅为合成数据 🧭" and row["detail"] == "🧭" * 18000
+        assert not row["active"] and row["unsettled"]
+
+
+@pytest.mark.asyncio
+async def test_runtime_atomic_change_across_connections(app):
+    key = ("c" * 64, 1)
+    async with open_database(app, pool_size=4) as sessions:
+        store = SQLRunStore(sessions)
+        await store.create(*key, _initial(*key))
+        barrier = asyncio.Barrier(4)
+
+        def reserve(row, now):
+            if row["balance"]:
+                row.update(balance=0, unsettled=True)
+                return True
+            return False
+
+        async def worker():
+            await barrier.wait()
+            return await SQLRunStore(sessions).change(*key, reserve)
+
+        async with asyncio.timeout(10):
+            results = await asyncio.gather(*(worker() for _ in range(4)))
+        assert sorted(results) == [False, False, False, True]
+        doc, _ = await store.read(*key)
+        assert doc["balance"] == 0 and doc["unsettled"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_runtime_clock_and_cancellation_during_lock_wait(app, cancel):
+    key = ("d" * 64, 2 if cancel else 1)
+    async with open_database(app, pool_size=2) as sessions, asyncio.timeout(10):
+        store = SQLRunStore(sessions)
+        await store.create(*key, _initial(*key))
+        issued = asyncio.Event()
+
+        def before_execute(conn, cursor, statement, params, context, executemany):
+            if "FOR UPDATE" in statement:
+                issued.set()
+
+        def edit(doc, now):
+            doc.update(balance=0)
+            return now
+
+        async with asyncio.TaskGroup() as group:
+            async with sessions.begin() as tx:
+                await tx.execute(
+                    text("SELECT 1 FROM runtime_runs WHERE scope=:s AND run_id=:i FOR UPDATE"),
+                    {"s": key[0], "i": key[1]},
+                )
+                engine = sessions.kw["bind"].sync_engine
+                event.listen(engine, "before_cursor_execute", before_execute)
+                try:
+                    contender = group.create_task(store.change(*key, edit))
+                    await issued.wait()
+                    held_at = await tx.scalar(
+                        text("SELECT TIMESTAMPDIFF(MICROSECOND,'1970-01-01',UTC_TIMESTAMP(6))")
+                    )
+                    assert not contender.done()
+                    if cancel:
+                        contender.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await contender
+                finally:
+                    event.remove(engine, "before_cursor_execute", before_execute)
+        if not cancel:
+            assert contender.result() >= held_at
+        current, _ = await store.read(*key)
+        assert current["balance"] == (1 if cancel else 0)
+
+
+@pytest.mark.asyncio
+async def test_runtime_rollback_and_inconsistent_projection(app):
+    key = ("e" * 64, 1)
+    async with open_database(app, pool_size=1) as sessions:
+        store = SQLRunStore(sessions)
+        await store.create(*key, _initial(*key))
+        stop = PermissionError("revoked")
+
+        def rejected(row, now):
+            row.update(balance=0, active=False)
+            raise stop
+
+        with pytest.raises(PermissionError) as failure:
+            await store.change(*key, rejected)
+        assert failure.value is stop
+        with pytest.raises(InvalidCheckpoint):
+            await store.change(*key, lambda doc, now: doc.update(run_id=2))
+        original, _ = await store.read(*key)
+        assert original["balance"] == 1 and original["active"]
+        async with sessions.begin() as tx:
+            await tx.execute(
+                text("UPDATE runtime_runs SET active=0 WHERE scope=:s AND run_id=1"),
+                {"s": key[0]},
+            )
+        with pytest.raises(InvalidCheckpoint):
+            await store.read(*key)
+        with pytest.raises(InvalidCheckpoint):
+            await store.change(*key, lambda *_: pytest.fail("edit must not repair corruption"))
+        with pytest.raises(RunExists):
+            await store.create(*key, _initial(*key))
+
+
+@pytest.mark.asyncio
+async def test_runtime_driver_failure_is_not_a_missing_run(app):
+    retention = app.model_copy(
+        update={
+            "username": "ax_retention",
+            "password": SecretStr(os.environ["AGENTX_TEST_RETENTION_KEY"]),
+        }
+    )
+    async with open_database(retention) as sessions:
+        with pytest.raises(StoreError) as failure:
+            await SQLRunStore(sessions).read("a" * 64, 1)
+        assert failure.value.__context__ is None
+        assert failure.value.__cause__ is None

@@ -1,5 +1,7 @@
 # Phase 5A · 从一次澄清到一次获准的工具调用
 
+本页保留进程内入口和第九轮实验约束。需要跨进程恢复请从[可靠执行与对账](RECOVERY.md)开始。第十轮同步修正两处排队行为。最后一个活跃任务开始等待人工时释放 Run 名额，回复后重新申请 Run 和 Task 名额。轮到工具时还要复核原批准的期限。
+
 ## 先跑离线示例
 
 在 AgentX 仓库根目录，使用 Python 3.12 和 uv。
@@ -57,4 +59,4 @@ result = await runtime.wait(run_id)
 
 - DeepSeek 需四个显式环境变量 `DEEPSEEK_API_KEY`、`AGENTX_DEEPSEEK_MODEL`、`AGENTX_DEEPSEEK_ENABLED`、`AGENTX_DEEPSEEK_MAX_CNY`。仅接受 `deepseek-flash`、开启值 `1`、不超过 10 元的正上限。按[价格说明](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)的峰时输入未命中和输出单价，每 token 分别预留 2 和 8 微元，整窗预留 1,048,576 个输入 token 再加指定输出上限。实际用量按同一保守费率核销。已知用量的上界不等于账单。[非思考原生函数](https://api-docs.deepseek.com/zh-cn/api/create-chat-completion/)禁止自动使用服务端搜索，单独一次调用不保留跨轮厂商消息。共享目录最多 30 次。
 - Codex 复用已有订阅与隔离参数，最多 20 次进程启动，拒收非预期工具事件。只能在可接受 CLI 内部请求与计量不透明的授权下使用。审批前看不到外部业务工具的执行结果，业务材料由 AgentX 选择。CLI 的运行选项与事件检查不能证明底层操作系统完全隔离。调用方应对敏感材料另行评估可分享范围。
-- 单次运行的预算不能替代累计调用限制。宿主在 `Runtime` 实例设置三层并发上限，在 `Limits` 设置输入与输出预留、调用总额、时限和重试额度。未知用量占账。使用 [ADR 0012](adr/0012-runtime.md) 中的限制判断何时停止。生产可靠性和跨进程恢复留在后续阶段。
+- 单次运行的预算不能替代累计调用限制。宿主在 `Runtime` 实例设置三层并发上限，在 `Limits` 设置输入与输出预留、调用总额、时限和重试额度。未知用量占账。使用 [ADR 0012](adr/0012-runtime.md) 中的限制判断何时停止。需要持久化时显式使用 [Phase 5B 入口](RECOVERY.md)，它不会继承或重新开放旧实验权限。

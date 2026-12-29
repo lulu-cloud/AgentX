@@ -53,7 +53,7 @@ def _combine(index: dict[str, Item], item: Item):
 
 
 class WorkingMemory:
-    """Owned solely by an executor attempt. No global cache or durable writeback."""
+    """Owned by one executor attempt. No global cache or long-term memory writeback."""
 
     def __init__(self, task: Task):
         self.task = task
@@ -66,6 +66,7 @@ class WorkingMemory:
         self.completed: list[dict] = []
         self.human: list[dict] = []
         self.stalls = 0
+        self.stall_reason = ""
         self.actions: list[tuple[str, ...]] = []
         self.seen = set(self.records)
         self.detail_seen: set[str] = set()
@@ -119,6 +120,41 @@ class WorkingMemory:
                 self.obtained.add(row.ref)
                 self.fresh.add(row.ref)
         self.stalls = 0 if progress else self.stalls + 1
+        self.stall_reason = self._reason(rows) if self.stalls else ""
+
+    @property
+    def empty_streak(self) -> int:
+        """Consecutive empty lookups, including several different calls in one batch."""
+        n = 0
+        for entry in reversed(self.completed):
+            if entry["status"] != "ok" or entry["refs"]:
+                break
+            n += 1
+        return n
+
+    @property
+    def invalid_streak(self) -> int:
+        """Equal invalid inputs have equal keys. No rejected argument content survives."""
+        n = 0
+        keys = (k for batch in reversed(self.actions) for k in reversed(batch))
+        for entry, key in zip(reversed(self.completed), keys, strict=True):
+            if entry["status"] != "invalid_arguments" or key != self.actions[-1][-1]:
+                break
+            n += 1
+        return n
+
+    def _reason(self, rows: list[Item]) -> str:
+        # Classify only deterministic changes. Timely but irrelevant new data can
+        # still count as progress. No claim about the quality of an investigation.
+        if rows:
+            if any(row.detail and row.ref in self.detail_seen for row in rows):
+                return "repeated_detail"
+            return "same_source"
+        if n := self.empty_streak:
+            return "consecutive_empty" if n > 1 else "empty"
+        if n := self.invalid_streak:
+            return "same_invalid_arguments" if n > 1 else "invalid_arguments"
+        return "no_reliable_change"
 
     def stalled(self, limit: int) -> str:
         if (

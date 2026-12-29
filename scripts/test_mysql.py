@@ -39,7 +39,9 @@ def local_docker(env: dict[str, str]) -> list[str]:
     return ["docker", f"--host={LOCAL_HOST}"]
 
 
-def run_tests(port: int, execute_sql: Callable[[str], None]) -> int:
+def run_tests(
+    port: int, execute_sql: Callable[[str], None], *, case: str | None = None, interactive=False
+) -> int:
     app = secrets.token_hex(24)
     migration = secrets.token_hex(24)
     retention = secrets.token_hex(24)
@@ -82,9 +84,18 @@ def run_tests(port: int, execute_sql: Callable[[str], None]) -> int:
         GRANT SELECT, INSERT ON agentx.research_calls TO 'ax_app'@'%';
         GRANT SELECT, INSERT ON agentx.memory_events TO 'ax_app'@'%';
         GRANT SELECT, INSERT ON agentx.memory_calls TO 'ax_app'@'%';
+        GRANT SELECT, INSERT, UPDATE (active, unsettled, digest, payload)
+            ON agentx.runtime_runs TO 'ax_app'@'%';
         GRANT SELECT, INSERT, DELETE ON agentx.memory_calls TO 'ax_retention'@'%';
         GRANT SELECT, DELETE ON agentx.memory_events TO 'ax_retention'@'%';
     """)
+    if case:
+        command = [sys.executable, "-IB", "scripts/runtime_lab", "--case", case]
+        if interactive:
+            command.append("--interactive")
+        return subprocess.call(
+            command, env={"AGENTX_TEST_PORT": str(port), "AGENTX_TEST_APP_KEY": app}
+        )
     env.update(
         AGENTX_TEST_PORT=str(port),
         AGENTX_TEST_APP_KEY=app,
@@ -92,7 +103,15 @@ def run_tests(port: int, execute_sql: Callable[[str], None]) -> int:
         AGENTX_TEST_RETENTION_KEY=retention,
     )
     return subprocess.call(
-        [sys.executable, "-m", "pytest", "-v", "--durations=0", "tests/mysql_integration.py"],
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-v",
+            "--durations=0",
+            "tests/mysql_integration.py",
+            "tests/mysql_faults.py",
+        ],
         env=env,
     )
 
@@ -105,7 +124,11 @@ def main() -> int:
         required=True,
         help="I verified the default socket belongs to an isolated local test daemon.",
     )
-    parser.parse_args()
+    parser.add_argument("--case", choices=[f"F{n:02}" for n in range(1, 16)])
+    parser.add_argument("--interactive", action="store_true")
+    args = parser.parse_args()
+    if args.interactive and args.case not in {"F03", "F06", "F07"}:
+        parser.error("choose F03, F06 or F07 for interaction")
     env = os.environ.copy()
     docker = local_docker(env)
     root = secrets.token_hex(24)
@@ -161,7 +184,7 @@ def main() -> int:
         host, port = address.strip().rsplit(":", 1)
         if host != "127.0.0.1":
             raise RuntimeError("Expected a loopback-only port")
-        return run_tests(int(port), execute_sql)
+        return run_tests(int(port), execute_sql, case=args.case, interactive=args.interactive)
     finally:
         subprocess.run([*docker, "rm", "-f", "-v", container], env=env, check=True)
 

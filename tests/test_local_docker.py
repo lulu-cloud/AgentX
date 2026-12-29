@@ -104,3 +104,27 @@ def test_ci_flow_pins_all_daemon_commands_including_cleanup(monkeypatch):
     assert MODULE["main"]() == 1
     assert [cmd[2] for cmd in commands] == ["run", "exec", "port", "exec", "exec", "rm"]
     assert all(cmd[:2] == ["docker", f"--host={HOST}"] for cmd in commands)
+
+
+@pytest.mark.parametrize("case", ["F03", "F06", "F07"])
+def test_lab_process_has_no_migration_credentials(monkeypatch, case):
+    runner = MODULE["run_tests"]
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: None)
+
+    def invoke(command, env):
+        assert command[1:] == ["-IB", "scripts/runtime_lab", "--case", case, "--interactive"]
+        assert set(env) == {"AGENTX_TEST_APP_KEY", "AGENTX_TEST_PORT"}
+        assert env["AGENTX_TEST_PORT"] == "1234"
+        return 0
+
+    monkeypatch.setattr(subprocess, "call", invoke)
+    assert runner(1234, lambda sql: None, case=case, interactive=True) == 0
+
+
+def test_invalid_lab_case_never_starts_a_daemon(monkeypatch):
+    monkeypatch.setattr(
+        sys, "argv", [str(SCRIPT), "--confirm-local-docker", "--case", "F02", "--interactive"]
+    )
+    with pytest.raises(SystemExit) as error:
+        MODULE["main"]()
+    assert error.value.code == 2
