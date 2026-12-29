@@ -8,6 +8,18 @@ AgentX 是独立的智能体平台，首个应用是股票研究。它要能接�
 
 第五轮在 Phase 2 中增加[邻段、有限补读和历史证据选择](docs/READING.md)。[第五轮工程评审](docs/reviews/round-05.md)区分已提交结果、离线重验和仍保留的失败。运行 `uv run --locked --offline python tests/reading_walkthrough.py` 可以看到四段输入如何只产生一条证据。合成演示不会调用真实服务。
 
+## 第八轮 · 没写主题时，哪条记忆该排在前面
+
+默认调用 `Memory.recall` 时，程序先检查范围、版本和来源，再用本地 BM25 为合规材料打分。只在两份材料中都出现的词，区分能力通常弱于指向其中一份的词。默认下限为 0.6，明确指定的主题和身份偏好另有规则。没有新增依赖、模型下载、常驻索引或后台服务。
+
+读[检索实操](docs/MEMORY.md#ranking)可以亲自核对逐词得分、恢复原版排序。见[选型依据与损失](docs/adr/0011-memory-retrieval.md)和[评审记录](docs/reviews/round-08.md)。本机对照中混合方案能减少无关项，BM25 在研究类问题上落后。选择轻量默认值尚不能证明回答会改善。
+
+在仓库根目录使用 Python 3.12，首次执行 `uv sync --locked` 后运行合成测试。测试只用进程内数据和临时 SQLite。
+
+```sh
+uv run --locked --offline pytest -qs tests/test_memory_retrieval.py tests/test_memory_ranking.py
+```
+
 ## 第七轮 · 一次失误如何帮助下一次任务
 
 [长期记忆](docs/MEMORY.md)可以从获准材料提炼经验，经审核按场景复用。看一份索引不完整的手册如何产生提醒，后来的一条反例又怎样改变它。用户偏好、经验与已有事实、研究和假设的版本引用共用检索入口。模型可建议遗忘，程序负责权限、版本和保护规则。

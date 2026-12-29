@@ -27,7 +27,7 @@ from agentx.memory.model import (
     Slot,
     Store,
 )
-from agentx.memory.ranking import Baseline, Ranker
+from agentx.memory.ranking import DEFAULT_RANKER, Ranker
 from agentx.memory.retrieval import (
     Candidate,
     Excluded,
@@ -62,7 +62,7 @@ class Memory:
         self._access = Access.model_validate(access)
         self._scope = self._access.scope
         self._clock = clock
-        self._ranker = Baseline() if ranker is None else ranker
+        self._ranker = DEFAULT_RANKER if ranker is None else ranker
 
     def _authorize(self):
         self._authority.authorize(self._access)

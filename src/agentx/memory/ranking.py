@@ -135,33 +135,47 @@ class BM25:
         return tuple(x if x > 0 and x >= self.min_score else None for x in totals)
 
 
+# The standalone BM25 constructor still exposes unthresholded scores for comparison.
+DEFAULT_RANKER = BM25(min_score=0.6)
+
+
 def evaluate(
     ranker: Ranker, question: str, documents: tuple[Document, ...]
 ) -> tuple[str, Scores, str | None]:
     """Validate the entire batch. An adapter can never create a candidate or rewrite a hit."""
     if not documents or not question:
         return "rules-v1", (None,) * len(documents), None
-    try:
-        name = ranker.name
-        if type(name) is not str or name not in (
-            "baseline-v1",
-            "bm25-v1",
-            "embedding-v1",
-            "hybrid-v1",
-        ):
-            reason = "unknown_ranker"
-        else:
-            values = ranker.score(question, documents)
+    # At most one attempt per built-in. Labels from adapters do not choose the fallback.
+    chain = [ranker]
+    if type(ranker) not in (BM25, Baseline):
+        chain.append(DEFAULT_RANKER)
+    if type(ranker) is not Baseline:
+        chain.append(Baseline())
+    reason = None
+    for scorer in chain:
+        try:
+            name = scorer.name
+            if type(name) is not str or name not in (
+                "baseline-v1",
+                "bm25-v1",
+                "embedding-v1",
+                "hybrid-v1",
+            ):
+                reason = "unknown_ranker"
+                continue
+            values = scorer.score(question, documents)
             if (
                 type(values) is tuple
                 and len(values) == len(documents)
                 and all(x is None or (type(x) is float and math.isfinite(x)) for x in values)
             ):
-                return name, values, None
+                return name, values, reason
             reason = "invalid_scores"
-    except (FileNotFoundError, ImportError):
-        reason = "missing_dependency"
-    except Exception:
-        # Only scoring is inside this block. Authorization and database failures propagate.
-        reason = "scoring_error"
-    return BM25.name, BM25().score(question, documents), reason
+        except PermissionError:
+            raise PermissionError("memory scoring denied") from None
+        except (FileNotFoundError, ImportError):
+            reason = "missing_dependency"
+        except Exception:
+            # Only scoring is inside this block. Use the last failure for diagnostics.
+            reason = "scoring_error"
+    raise RuntimeError("no local memory scorer available")

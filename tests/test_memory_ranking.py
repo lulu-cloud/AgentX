@@ -11,7 +11,7 @@ from memory_checks import command
 
 from agentx.llm import FakeModel, encode
 from agentx.memory import Conflict, Memory, Query, Slot
-from agentx.memory.ranking import BM25, Baseline, Document, evaluate
+from agentx.memory.ranking import BM25, DEFAULT_RANKER, Baseline, Document, evaluate
 from agentx.memory_demo import CASE, LESSON, NOTES, OWNER, SLOT, disposable, scripted
 from agentx.memory_sources import Note, Sources
 from agentx.memory_sql import SQLStore
@@ -101,12 +101,79 @@ def test_unregistered_scorer_is_never_called_and_cancellation_propagates():
     assert evaluate(model, "Atlas", (DOC,)) == ("bm25-v1", (1.0,), "unknown_ranker")
 
 
+def test_authorization_denial_never_downgrades():
+    def denied(*args):
+        raise PermissionError("sensitive detail")
+
+    with pytest.raises(PermissionError, match="^memory scoring denied$"):
+        evaluate(Local(denied), "QA", (DOC,))
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_bm25_failure_reaches_baseline_once_then_stops(monkeypatch, external):
+    attempts = []
+
+    def unavailable(*args):
+        attempts.append("external")
+        raise ImportError
+
+    def broken(*args):
+        attempts.append("bm25")
+        raise RuntimeError("internal detail")
+
+    def invalid(*args):
+        attempts.append("baseline")
+        return (float("nan"),)
+
+    ranker = Local(unavailable) if external else BM25(min_score=0.6)
+    expected = ["external", "bm25"] if external else ["bm25"]
+    monkeypatch.setattr(BM25, "score", broken)
+    assert evaluate(ranker, "QA", (DOC,)) == ("baseline-v1", (1.0,), "scoring_error")
+    assert attempts == expected
+    attempts.clear()
+    monkeypatch.setattr(Baseline, "score", invalid)
+    with pytest.raises(RuntimeError, match="no local memory scorer"):
+        evaluate(ranker, "QA", (DOC,))
+    assert attempts == [*expected, "baseline"]
+
+
 async def approve(app, sources, slot=SLOT, note="guide"):
     pin = await sources.pin("note", note, 1)
     await app.write(
         command("propose", key="p" + slot.digest, slot=slot, content=LESSON, refs=(pin,))
     )
     return (await app.write(command("approve", 1, key="a" + slot.digest, slot=slot))).event
+
+
+@pytest.mark.asyncio
+async def test_default_and_adapter_fallback_share_the_selected_floor():
+    sources = Sources(CASE, notes=NOTES)
+    assert DEFAULT_RANKER == BM25(min_score=0.6)
+
+    def missing(*args):
+        raise FileNotFoundError
+
+    async with disposable() as sessions, Observability(stream=StringIO()) as obs:
+        args = SQLStore(sessions), sources, obs, OWNER
+        app = Memory(*args)
+        for topic in ("chapter", "section"):
+            await approve(app, sources, SLOT.model_copy(update={"topic": topic}))
+        query = Query(scene=SLOT.scene, question="chapter 附录")
+        raw = await Memory(*args, ranker=BM25()).recall(query)
+        assert len(raw.hits) == 2 and 0 < raw.scores[1] < 0.6
+        selected = await Memory(*args, ranker=BM25(min_score=0.6)).recall(query)
+        default = await app.recall(query)
+        fallback = await Memory(*args, ranker=Local(missing)).recall(query)
+        for answer in (default, fallback):
+            assert answer.stats.algorithm == "bm25-v1"
+            assert answer.hits == selected.hits == raw.hits[:1]
+            assert answer.scores == selected.scores and answer.context == selected.context
+            assert answer.excluded[0].reason == "low_relevance"
+        assert (
+            default.stats.fallback is None and fallback.stats.fallback == "missing_dependency"
+        )
+        legacy = await Memory(*args, ranker=Baseline()).recall(query)
+        assert len(legacy.hits) == 2 and legacy.stats.algorithm == "baseline-v1"
 
 
 @pytest.mark.asyncio
@@ -185,7 +252,7 @@ async def test_explicit_topics_survive_abstention_and_do_not_expand_the_context(
     sources = Sources(CASE, notes=NOTES)
     async with disposable() as sessions, Observability(stream=StringIO()) as obs:
         store = SQLStore(sessions)
-        old = Memory(store, sources, obs, OWNER)
+        old = Memory(store, sources, obs, OWNER, ranker=Baseline())
         await approve(old, sources)
         await approve(old, sources, SLOT.model_copy(update={"topic": "其他"}))
         assert {e.reason for e in (await old.recall(QUERY)).excluded} == {"no_keyword"}
