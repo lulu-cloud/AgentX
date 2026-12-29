@@ -287,7 +287,7 @@ class Dispatcher:
                 if outcome.usage:
                     metrics.input_tokens, metrics.output_tokens = outcome.usage
                 # A blocking adapter can return before the loop runs its timeout callback.
-                if timer.expired() or monotonic() >= end:
+                if outcome.result is not None and (timer.expired() or monotonic() >= end):
                     return Outcome(outcome.usage, {"error": "timeout"}, origin=outcome.digest)
                 return outcome
         except ModelError as exc:

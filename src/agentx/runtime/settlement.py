@@ -114,16 +114,20 @@ def settle(
     outcome: Outcome,
     now: int,
 ) -> bool:
-    usage = outcome.usage
-    if not usage or call.kind != "model" or not call.sent_us:
+    """Pin the first matching attestation independently of metering and ownership.
+
+    Meter-only, body-only and combined receipts may arrive in any order. A stale
+    executor can contribute proof but cannot attach content or advance the task.
+    """
+    if not call.sent_us or not agrees(call, outcome):
         return False
-    if call.metered_us:
-        if (call.input_tokens, call.output_tokens) != usage:
-            raise ValueError("conflicting usage")
-        return False
-    # This path is also used by a returning, no-longer-current executor.
-    if outcome.result is not None:
+    pinned = outcome.result is not None and not call.receipt_digest
+    if pinned:
         call.receipt_digest = outcome.digest
+        state.mark("receipt.attested")
+    usage = outcome.usage
+    if not usage or call.kind != "model" or call.metered_us:
+        return pinned
     call.input_tokens, call.output_tokens = usage
     call.metered_us = now
     state.frozen = state.ledger().frozen
@@ -156,7 +160,6 @@ def receive(state: Checkpoint, call: Invocation, outcome: Outcome, now: int):
     call.stage, call.received_us = "received", now
     call.result = outcome.result
     call.error = outcome.result.get("error", "")
-    call.receipt_digest = outcome.digest
     call.result_digest = fingerprint(call.result)
     task.status = "running"
     state.mark(f"{call.kind}.received")

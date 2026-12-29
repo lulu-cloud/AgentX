@@ -332,7 +332,11 @@ async def test_known_timeout_without_usage_accepts_only_the_original_late_reply(
     assert after["budget"]["held_tokens"] == 0 and after["reason"] == "timeout"
 
 
-async def test_old_generation_can_meter_but_cannot_change_the_attested_response():
+@pytest.mark.parametrize("early_usage", [True, False])
+@pytest.mark.parametrize("has_usage", [True, False])
+async def test_old_generation_can_meter_but_cannot_change_the_attested_response(
+    early_usage, has_usage
+):
     import asyncio
 
     started, release = asyncio.Event(), asyncio.Event()
@@ -340,7 +344,7 @@ async def test_old_generation_can_meter_but_cannot_change_the_attested_response(
     async def hold(ticket):
         started.set()
         await release.wait()
-        return Reply(encode(PLAIN), "test", 100, 20)
+        return Reply(encode(PLAIN), "test", *((100, 20) if has_usage else (None, None)))
 
     db, a = Local(), Script(hold)
     owner, newcomer = a.host(db), a.host(db)
@@ -349,17 +353,26 @@ async def test_old_generation_can_meter_but_cannot_change_the_attested_response(
     await asyncio.wait_for(started.wait(), 2)
     db.now += 16_000_000
     assert (await newcomer.recover(rid))["status"] == "waiting_receipt"
+    [ticket] = a.calls
+    cid = ticket.call_id
+    if early_usage:
+        a.receipts[cid] = Receipt(ticket, usage=(100, 20))
+        assert await newcomer.reconcile(rid, cid)
     release.set()
     with pytest.raises(Busy):
         await old
     paid = await newcomer.get_status(rid)
-    assert paid["budget"]["cost_micros"] == 280 and paid["status"] == "waiting_receipt"
-    [ticket] = a.calls
-    cid = ticket.call_id
+    assert paid["budget"]["cost_micros"] == (280 if early_usage or has_usage else 0)
+    assert paid["status"] == "waiting_receipt"
+    assert paid["calls"][0]["receipt_digest"]
     for returned, status in ((ASK, "waiting_receipt"), (PLAIN, "completed")):
         a.receipts[cid] = Receipt(ticket, reply=Reply(encode(returned), "test", 100, 20))
         out = await newcomer.recover(rid)
-        assert out["status"] == status and out["budget"] == paid["budget"] and not out["humans"]
+        assert out["status"] == status and not out["humans"]
+        if status == "completed":
+            assert out["budget"]["cost_micros"] == 280 and not out["unsettled"]
+        else:
+            assert out["budget"] == paid["budget"]
 
 
 async def test_cancel_during_last_source_check_prevents_dispatch():
@@ -427,3 +440,87 @@ async def test_grant_changed_while_initial_recall_in_flight_is_not_resampled_as_
     out = await rt.recover(await rt.submit((task,)))
     assert out["reason"] == "permission" and not a.calls
     assert PAGE.summary not in encode(db.row())
+
+
+@pytest.mark.parametrize("usage_first", [True, False])
+async def test_reconciliation_can_pin_a_proof_before_or_after_a_meter(usage_first):
+    a = Script(TimeoutError())
+    _, rid, rt, _ = await run_one(a, Task("x", "goal", ()))
+    [ticket] = a.calls
+    cid = ticket.call_id
+    cost = Receipt(ticket, usage=(100, 20))
+    proof = Receipt(ticket, reply=Reply(encode(PLAIN), "test", None, None))
+    for evidence in (cost, proof) if usage_first else (proof, cost):
+        a.receipts[cid] = evidence
+        assert await rt.reconcile(rid, cid)
+        assert not await rt.reconcile(rid, cid)
+    a.receipts[cid] = Receipt(ticket, reply=Reply(encode(ASK), "test", 100, 20))
+    state = await rt.recover(rid)
+    assert state["status"] == "waiting_receipt" and state["budget"]["cost_micros"] == 280
+    a.receipts[cid] = proof
+    after = await rt.recover(rid)
+    assert after["status"] == "completed" and after["budget"] == state["budget"]
+
+
+async def test_returning_tool_pins_result_even_though_dispatch_fee_is_already_paid():
+    import asyncio
+
+    db, a = Local(), Script(READ, FINISH)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(args):
+        items = await a.read(args)
+        started.set()
+        await release.wait()
+        return items
+
+    tool = a.tool(invoke=hold, cost_micros=12, retries=1)
+    owner, new = a.host(db, tool=tool), a.host(db, tool=tool)
+    rid = await owner.submit((BASE,), limits=LIMITS)
+    old = asyncio.create_task(owner.recover(rid))
+    await asyncio.wait_for(started.wait(), 2)
+    db.now += 16_000_000
+    waiting = await new.recover(rid)
+    assert waiting["status"] == "waiting_receipt" and waiting["budget"]["cost_micros"] == 292
+    release.set()
+    with pytest.raises(Busy):
+        await old
+    [(ticket, _)] = a.hits
+    cid = ticket.call_id
+    a.receipts[cid] = Receipt(ticket, items=(replace(PAGE, summary="changed"),))
+    out = await new.recover(rid)
+    assert out["status"] == "waiting_receipt" and out["budget"] == waiting["budget"]
+    assert "changed" not in encode(db.row())
+    a.receipts[cid] = Receipt(ticket, error="retryable")
+    conflict = await new.recover(rid)
+    assert conflict["status"] == "waiting_receipt" and conflict["budget"] == waiting["budget"]
+    assert len(a.hits) == 1
+    a.receipts[cid] = Receipt(ticket, items=(PAGE,))
+    final = await new.recover(rid)
+    assert final["status"] == "completed" and final["budget"]["cost_micros"] == 572
+    assert len(a.hits) == 1 and len(a.calls) == 2
+
+
+async def test_deadline_after_scheduling_is_a_terminal_budget_stop_not_busy():
+    class PassedDuringQueue(Local):
+        move = False
+
+        async def change(self, scope, run_id, edit):
+            result = await super().change(scope, run_id, edit)
+            if edit.__name__ == "_claim":
+                self.move = True
+            return result
+
+        async def read(self, scope, run_id):
+            row, now = await super().read(scope, run_id)
+            if self.move:
+                self.move = False
+                self.now = row["deadline_us"]
+            return row, now
+
+    a = Script(PLAIN)
+    rt = a.host(PassedDuringQueue())
+    rid = await rt.submit((BASE,), limits=LIMITS)
+    out = await rt.recover(rid)
+    assert not a.calls and not out["active"]
+    assert out["status"] == "budget_exhausted" and out["reason"] == "time"

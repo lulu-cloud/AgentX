@@ -248,7 +248,7 @@ class ReliableRuntime:
         call = state.invocation(call_id)
         if state.adapter != self._host.adapter():
             raise PermissionError("different receipt adapter")
-        if not call.owed or (state.active and call.metered_us):
+        if not call.owed or (state.active and call.metered_us and call.receipt_digest):
             return False
         return await self._dispatch.meter(state, call)
 
@@ -379,16 +379,22 @@ class ReliableRuntime:
                         await pulse
             return await self.get_status(run_id)
 
+    async def _owned(self, rid, epoch):
+        state, now = await self._read(rid)
+        if not state.active:
+            raise _Stopped
+        # The absolute deadline also caps the lease. Report the deadline first,
+        # including when a task has just waited for a local execution slot.
+        if now >= state.deadline_us:
+            await self._edit(rid, lambda s, n: s.check_time(n))
+            raise _Stopped
+        state.owned(epoch, now)
+        return state, now
+
     async def _drive(self, rid, epoch):
         checked: set[int] = set()
         while True:
-            state, now = await self._read(rid)
-            if not state.active:
-                return
-            if now >= state.deadline_us:
-                await self._edit(rid, lambda s, n: s.check_time(n))
-                return
-            state.owned(epoch, now)
+            state, now = await self._owned(rid, epoch)
             try:
                 async with asyncio.timeout((state.deadline_us - now) / 1_000_000):
                     tasks = await self._host.verify_all(state)
@@ -420,10 +426,7 @@ class ReliableRuntime:
 
     async def _advance(self, rid, tid, epoch, task, checked):
         async with self._tasks:
-            state, now = await self._read(rid)
-            if not state.active:
-                return
-            state.owned(epoch, now)
+            state, now = await self._owned(rid, epoch)
             step = state.task(tid)
 
             async def finish(status, reason):
