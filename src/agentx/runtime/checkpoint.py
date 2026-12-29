@@ -65,7 +65,8 @@ class Invocation(_Data):
     result: dict | None = Field(default=None, repr=False)
     result_digest: str = ""
     late_digest: str = ""
-    metering_digest: str = ""
+    # External proof may differ from an internal refusal (timeout, permission, size).
+    receipt_digest: str = ""
     result_refs: list[str] = Field(default_factory=list, repr=False)
 
     def ticket(self, run_id: int) -> Ticket:

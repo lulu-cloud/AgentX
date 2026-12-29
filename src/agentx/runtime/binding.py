@@ -1,6 +1,7 @@
 """Reassemble a fixed plan from trusted host capabilities and compare its seal."""
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import Callable, Iterable
 from dataclasses import asdict
 from graphlib import TopologicalSorter
 from time import monotonic
@@ -152,8 +153,31 @@ class Binding:
         work = WorkingMemory(task) if t.work is None else load_work(task, self.tools, t.work)
         return run, step, work
 
-    def fence(self, tasks: dict[int, Task]) -> Callable[[], bool]:
+    async def preflight(self, tasks: tuple[Task, ...], limits: Limits):
+        """Verify original material before its first durable copy."""
+        binding = self.seal(tasks, limits)
+        valid = self.fence(tasks)
+        if any(t.initial and t.verify is not None for t in tasks):
+            try:
+                end = monotonic() + limits.timeout_s
+                async with asyncio.timeout(limits.timeout_s):
+                    for t in tasks:
+                        if (
+                            t.initial
+                            and t.verify is not None
+                            and await t.verify(t.initial) is not True
+                        ):
+                            raise PermissionError
+                if monotonic() >= end or self.seal(tasks, limits) != binding:
+                    raise PermissionError
+            except Exception:
+                raise PermissionError("initial sources unavailable") from None
+        return binding, valid
+
+    def fence(self, tasks: Iterable[Task]) -> Callable[[], bool]:
         """Recheck cheap, synchronous host generations after taking a DB lock."""
+
+        plan = tuple(tasks)
 
         def stamp():
             return (
@@ -161,7 +185,7 @@ class Binding:
                 self.adapter(),
                 tuple(
                     (tool.version, grant(tool, task))
-                    for task in tasks.values()
+                    for task in plan
                     for tool in (self.tools[k] for k in task.tools)
                 ),
             )

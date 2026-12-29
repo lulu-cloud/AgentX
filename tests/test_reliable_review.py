@@ -19,7 +19,7 @@ from test_reliable_runtime import (
 )
 
 from agentx.llm import ModelError, Reply, encode
-from agentx.runtime import Item, Policy, Receipt, Task
+from agentx.runtime import Busy, Item, Policy, Receipt, Task
 from agentx.runtime.budget import Exhausted
 from agentx.runtime.store import StoreError
 
@@ -252,3 +252,178 @@ async def test_provider_overspend_signal_freezes_unpriced_usage():
     assert out["reason"] == "overspend" and out["frozen"]
     assert out["budget"]["held_micros"] == 22000
     assert out["unsettled"] and not out["active"]
+
+
+@pytest.mark.parametrize("when", ["withdrawn", "create", "start"])
+async def test_dynamic_material_admission_checks_precede_first_durable_copy(when):
+    a = Script(PLAIN)
+    allowed = when != "withdrawn"
+
+    def revoke():
+        nonlocal allowed
+        a.access, allowed = "v2", False
+
+    async def verify(items):
+        return allowed
+
+    async def recall(goal):
+        return (PAGE,)
+
+    class WaitToCreate(Interrupt):
+        async def create(self, scope, rid, build):
+            if when == "create":
+                revoke()
+            await super().create(scope, rid, build)
+
+    db = WaitToCreate()
+    task = Task("x", "inspect", (), initial=(PAGE,), verify=verify)
+    if when == "start":
+        db.before = ("start", revoke)
+        task = replace(task, initial=(), recall=recall)
+    rt = a.host(db, resolve=lambda _: (task,))
+    if when == "start":
+        out = await rt.recover(await rt.submit((task,)))
+        assert out["reason"] == "permission"
+        assert PAGE.summary not in encode(db.row())
+    else:
+        with pytest.raises(PermissionError):
+            await rt.submit((task,))
+        assert not db.rows
+    assert not a.calls
+
+
+@pytest.mark.parametrize("attr", ["access", "grant"])
+@pytest.mark.parametrize("approved", [True, False])
+async def test_withdrawal_before_intent_does_not_create_a_dispatch_liability(attr, approved):
+    db, a = Interrupt(), Script(READ, FINISH)
+    tool = a.tool(policy=Policy.REQUIRE_APPROVAL, read_only=False, cost_micros=15)
+    rt = a.host(db, tool=tool)
+    rid = await rt.submit((BASE,), limits=LIMITS)
+    if approved:
+        await rt.recover(rid)
+        [q] = await rt.pending(rid)
+        await rt.respond(rid, q["request_id"], approved=True)
+    db.before = ("intent", lambda: setattr(a, attr, "v2"))
+    out = await rt.recover(rid)
+    assert out["reason"] == "permission"
+    assert out["calls"][-1]["stage"] == "released" and not out["unsettled"]
+    assert out["budget"]["cost_micros"] == (280 if approved else 0)
+    assert not out["budget"]["held_tokens"] and not a.hits
+    if approved:
+        assert out["humans"][0]["status"] == "cancelled"
+
+
+async def test_known_timeout_without_usage_accepts_only_the_original_late_reply():
+    async def late(ticket):
+        sleep(0.025)  # noqa: ASYNC251 - deliberately exceed a cooperative timeout
+        return Reply(encode(PLAIN), "test", None, None)
+
+    a = Script(late)
+    db, rid, rt, out = await run_one(
+        a, Task("x", "demo", ()), limits=replace(LIMITS, model_timeout_s=0.005)
+    )
+    assert out["reason"] == "timeout" and "candidate" not in encode(db.row())
+    [ticket] = a.calls
+    cid = ticket.call_id
+    for returned, accepted in ((ASK, False), (PLAIN, True)):
+        a.receipts[cid] = Receipt(ticket, reply=Reply(encode(returned), "test", 100, 20))
+        assert await rt.reconcile(rid, cid) is accepted
+    after = await rt.get_status(rid)
+    assert after["budget"]["held_tokens"] == 0 and after["reason"] == "timeout"
+
+
+async def test_old_generation_can_meter_but_cannot_change_the_attested_response():
+    import asyncio
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(ticket):
+        started.set()
+        await release.wait()
+        return Reply(encode(PLAIN), "test", 100, 20)
+
+    db, a = Local(), Script(hold)
+    owner, newcomer = a.host(db), a.host(db)
+    rid = await owner.submit((Task("x", "demo", ()),), limits=LIMITS)
+    old = asyncio.create_task(owner.recover(rid))
+    await asyncio.wait_for(started.wait(), 2)
+    db.now += 16_000_000
+    assert (await newcomer.recover(rid))["status"] == "waiting_receipt"
+    release.set()
+    with pytest.raises(Busy):
+        await old
+    paid = await newcomer.get_status(rid)
+    assert paid["budget"]["cost_micros"] == 280 and paid["status"] == "waiting_receipt"
+    [ticket] = a.calls
+    cid = ticket.call_id
+    for returned, status in ((ASK, "waiting_receipt"), (PLAIN, "completed")):
+        a.receipts[cid] = Receipt(ticket, reply=Reply(encode(returned), "test", 100, 20))
+        out = await newcomer.recover(rid)
+        assert out["status"] == status and out["budget"] == paid["budget"] and not out["humans"]
+
+
+async def test_cancel_during_last_source_check_prevents_dispatch():
+    import asyncio
+
+    db, a = Interrupt(), Script(PLAIN)
+    confirmed, entered, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def verify(items):
+        if confirmed.is_set():
+            entered.set()
+            await release.wait()
+        return True
+
+    db.before = ("confirm", confirmed.set)
+    task = Task("demo", "check", (), initial=(PAGE,), verify=verify)
+    rt = a.host(db, resolve=lambda _: (task,))
+    rid = await rt.submit((task,), limits=LIMITS)
+    driving = asyncio.create_task(rt.recover(rid))
+    await asyncio.wait_for(entered.wait(), 2)
+    assert await rt.cancel(rid)
+    release.set()
+    final = await driving
+    assert final["status"] == "cancelled" and not a.calls
+
+
+@pytest.mark.parametrize("reason", ["permission", "checkpoint_size"])
+async def test_refused_local_copy_still_accepts_late_usage_on_the_original_reply(
+    reason, monkeypatch
+):
+    a = Script()
+    db = Interrupt()
+    task = Task("x", "goal", ())
+    answer = action(answer="x" * 30000)
+    if reason == "checkpoint_size":
+        monkeypatch.setattr("agentx.runtime.reliable.MAX_BYTES", 65536 + 12000)
+    else:
+        db.before = ("record", lambda: setattr(a, "access", "v2"))
+    a.script.append(Reply(encode(answer), "test", None, None))
+    rt = a.host(db)
+    rid = await rt.submit((task,), limits=LIMITS)
+    out = await rt.recover(rid)
+    assert out["reason"] == reason and "x" * 30000 not in encode(db.row())
+    assert out["budget"]["held_tokens"] == 10000
+    [ticket] = a.calls
+    a.receipts[ticket.call_id] = Receipt(ticket, reply=Reply(encode(answer), "test", 100, 20))
+    assert await rt.reconcile(rid, ticket.call_id)
+    state = await rt.get_status(rid)
+    assert state["budget"]["cost_micros"] == 280 and not state["active"]
+    assert state["reason"] == reason and "x" * 30000 not in encode(db.row())
+
+
+async def test_grant_changed_while_initial_recall_in_flight_is_not_resampled_as_valid():
+    a, db = Script(), Local()
+
+    async def recall(goal):
+        a.access = "v2"
+        return (PAGE,)
+
+    async def verify(items):
+        return True
+
+    task = Task("demo", "goal", (), recall=recall, verify=verify)
+    rt = a.host(db, resolve=lambda _: (task,))
+    out = await rt.recover(await rt.submit((task,)))
+    assert out["reason"] == "permission" and not a.calls
+    assert PAGE.summary not in encode(db.row())

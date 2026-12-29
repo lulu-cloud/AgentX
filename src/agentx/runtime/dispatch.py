@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import asdict
+from functools import partial
 from time import monotonic
 
 from agentx.llm import ModelError, Request, fingerprint
@@ -43,6 +44,10 @@ class Dispatcher:
         """One runnable step of one task. The scheduler never overlaps sibling turns
         of this same task. Independent tasks can race for the last reservation.
         """
+        # Capture the validated generation before any source read or queue wait.
+        # Every forward transition checks it again in its own short transaction.
+        current = self.host.restore(state)
+        edit = partial(self.edit, valid=self.host.fence(current.values()))
         run, step, work = self.host.local(state, t, task, now)
         rid, tid, epoch = state.run_id, t.task_id, state.epoch
         await self._verify(run, work, step, first=not t.started_us)
@@ -57,7 +62,7 @@ class Dispatcher:
                 )
                 s.mark("task.started")
 
-            await self.edit(rid, start, epoch)
+            await edit(rid, start, epoch)
             return
         if t.current:
             call = state.invocation(t.current)
@@ -82,26 +87,26 @@ class Dispatcher:
             def apply(s, n):
                 apply_result(s, s.task(tid), work, self.host.tools, n, batch)
 
-            await self.edit(rid, apply, epoch)
+            await edit(rid, apply, epoch)
             return
         if t.question and state.interaction(t.question).approved is not True:
 
             def answer(s, n):
                 use_response(s, s.task(tid), work, n)
 
-            await self.edit(rid, answer, epoch)
+            await edit(rid, answer, epoch)
             return
         if t.proposals and not t.ready():
 
             def update(s, n):
                 feedback(s, s.task(tid), work, n)
 
-            await self.edit(rid, update, epoch)
+            await edit(rid, update, epoch)
             return
         if t.proposals:
             async with self.tools:
                 auth = prepare_tool(task, self.host.tools, t)
-                await self._send(state, t, run, work, None, {}, auth, checked)
+                await self._send(edit, state, t, run, work, None, {}, auth, checked)
             return
         run.ledger.start_iteration()
         step.iteration += 1
@@ -112,7 +117,7 @@ class Dispatcher:
                 {key: self.host.tools[key] for key in task.tools},
                 self.host.provider,
             )
-        await self._send(state, t, run, work, request, visible, None, checked)
+        await self._send(edit, state, t, run, work, request, visible, None, checked)
         return
 
     @staticmethod
@@ -132,6 +137,7 @@ class Dispatcher:
 
     async def _send(
         self,
+        edit,
         state,
         t,
         run,
@@ -183,7 +189,7 @@ class Dispatcher:
             s.mark(kind + ".prepared")
             return c.ticket(rid)
 
-        ticket = await self.edit(rid, reserve, epoch)
+        ticket = await edit(rid, reserve, epoch)
         cid = ticket.call_id
         await self._verify(run, work)
         ready = self._current(state, t, tool)
@@ -207,7 +213,7 @@ class Dispatcher:
             s.mark(kind + ".sent")
             return c.retry_of
 
-        retry_of = await self.edit(rid, intent, epoch)
+        retry_of = await edit(rid, intent, epoch)
         # Network and user code execute only after durable intent. No blind retries,
         # even if a transport says it timed out before receiving any bytes.
 
@@ -225,10 +231,13 @@ class Dispatcher:
                 expiry = min(expiry, q.expires_us)
             return (expiry - n) / 1_000_000
 
+        if work.task.verify is not None:
+            # Check cancellation on both sides of potentially slow source I/O.
+            # The host generation covers changes during the final DB wait.
+            await edit(rid, confirm, epoch)
+            await self._verify(run, work)
         before = monotonic()
-        window = await self.edit(rid, confirm, epoch)
-        # The source might have changed while we waited for the row lock.
-        await self._verify(run, work)
+        window = await edit(rid, confirm, epoch)
         ready = self._current(state, t, ready)
         run.check()
         if monotonic() - before >= window:
@@ -279,7 +288,7 @@ class Dispatcher:
                     metrics.input_tokens, metrics.output_tokens = outcome.usage
                 # A blocking adapter can return before the loop runs its timeout callback.
                 if timer.expired() or monotonic() >= end:
-                    return Outcome(outcome.usage, {"error": "timeout"})
+                    return Outcome(outcome.usage, {"error": "timeout"}, origin=outcome.digest)
                 return outcome
         except ModelError as exc:
             return Outcome(None, None, freeze=not tool and str(exc) == "overspend")
@@ -324,7 +333,7 @@ class Dispatcher:
                     tasks = await self.host.verify_all(
                         state, task_id=ticket.task_id, additions=items_of(outcome.result)
                     )
-                    keep = self.host.fence(tasks)
+                    keep = self.host.fence(tasks.values())
             except Exception:
                 pass
 
@@ -336,7 +345,7 @@ class Dispatcher:
             if valid.freeze:
                 s.frozen = True
                 s.mark("usage.frozen")
-            settle(s, c, valid.usage, n)
+            settle(s, c, valid, n)
             s.check_time(n)
             # A late invocation may settle usage. Only the current owner may
             # advance this task or turn material into another model decision.
@@ -351,7 +360,7 @@ class Dispatcher:
                     and material
                     and (keep is None or s.binding != state.binding or not keep())
                 ):
-                    valid = Outcome(valid.usage, {"error": "permission"})
+                    valid = Outcome(valid.usage, {"error": "permission"}, origin=valid.digest)
                 receive(s, c, valid, n)
             else:
                 audit_late(s, c, valid)
@@ -369,9 +378,7 @@ class Dispatcher:
                 raise InvalidCheckpoint("meter mismatch")
             if not agrees(current, outcome):
                 return False
-            changed = settle(s, current, outcome.usage, n)
-            if changed and outcome.result is not None and not current.result_digest:
-                current.metering_digest = fingerprint(outcome.result)
+            changed = settle(s, current, outcome, n)
             s.check_time(n)
             return audit_late(s, current, outcome) or changed
 

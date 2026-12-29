@@ -112,7 +112,7 @@ class ReliableRuntime:
     async def submit(
         self, tasks: tuple[Task, ...], *, limits: Limits = _DEFAULTS, run_id: int | None = None
     ) -> int:
-        binding = self._host.seal(tasks, limits)
+        binding, valid = await self._host.preflight(tasks, limits)
         if run_id is None:
             run_id = secrets.randbits(63) or 1
         if type(run_id) is not int or not 0 < run_id < 1 << 63:
@@ -123,6 +123,8 @@ class ReliableRuntime:
         ]
 
         def build(now):
+            if not valid():
+                raise PermissionError("stale grant")
             raw = Checkpoint(
                 format_version="agentx.run/1",
                 scope=self._scope,
@@ -148,7 +150,12 @@ class ReliableRuntime:
         return Checkpoint.load(data, self._scope, rid), now
 
     async def _edit[T](
-        self, rid: int, action: Callable[[Checkpoint, int], T], epoch: int | None = None
+        self,
+        rid: int,
+        action: Callable[[Checkpoint, int], T],
+        epoch: int | None = None,
+        *,
+        valid: Callable[[], bool] | None = None,
     ) -> T:
         @wraps(action)
         def apply(raw, now):
@@ -161,6 +168,8 @@ class ReliableRuntime:
                     raw.update(state.model_dump(mode="json"))
                     return _Stopped
                 state.owned(epoch, now)
+            if valid is not None and not valid():
+                raise PermissionError("stale grant")
             result = action(state, now)
             out = state.model_dump(mode="json")
             # Protect capacity for terminal flags and late metering. Do not discard
@@ -300,10 +309,10 @@ class ReliableRuntime:
                 raise ValueError("clarification required")
             _text(answer, 4096)
 
-        valid = self._host.fence(tasks)
+        valid = self._host.fence(tasks.values())
 
         def respond(current, at):
-            if current.binding != state.binding or not valid():
+            if current.binding != state.binding:
                 raise PermissionError("stale grant")
             asked = current.interaction(request_id)
             if (
@@ -321,7 +330,7 @@ class ReliableRuntime:
         with self._host.obs.span(
             "runtime.human", run_id=run_id, task_id=q.task_id, attempt_id=q.attempt_id
         ):
-            await self._edit(run_id, respond)
+            await self._edit(run_id, respond, valid=valid)
 
     def _claim(self, state: Checkpoint, now: int):
         if not state.active:

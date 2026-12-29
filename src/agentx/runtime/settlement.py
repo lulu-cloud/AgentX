@@ -13,6 +13,11 @@ class Outcome:
     usage: tuple[int, int] | None
     result: dict | None = field(repr=False)
     freeze: bool = False
+    origin: str = ""
+
+    @property
+    def digest(self) -> str:
+        return self.origin or (fingerprint(self.result) if self.result is not None else "")
 
 
 def _units(pair):
@@ -99,22 +104,26 @@ def agrees(call: Invocation, outcome: Outcome) -> bool:
         and (call.input_tokens, call.output_tokens) != outcome.usage
     ):
         return False
-    known = call.result_digest or call.late_digest or call.metering_digest
-    return not known or outcome.result is None or known == fingerprint(outcome.result)
+    known = call.receipt_digest or call.late_digest or call.result_digest
+    return not known or outcome.result is None or known == outcome.digest
 
 
 def settle(
     state: Checkpoint,
     call: Invocation,
-    usage: tuple[int, int] | None,
+    outcome: Outcome,
     now: int,
 ) -> bool:
+    usage = outcome.usage
     if not usage or call.kind != "model" or not call.sent_us:
         return False
     if call.metered_us:
         if (call.input_tokens, call.output_tokens) != usage:
             raise ValueError("conflicting usage")
         return False
+    # This path is also used by a returning, no-longer-current executor.
+    if outcome.result is not None:
+        call.receipt_digest = outcome.digest
     call.input_tokens, call.output_tokens = usage
     call.metered_us = now
     state.frozen = state.ledger().frozen
@@ -130,7 +139,7 @@ def audit_late(state: Checkpoint, call: Invocation, outcome: Outcome) -> bool:
         and not call.late_digest
         and outcome.result is not None
     ):
-        call.late_digest = fingerprint(outcome.result)
+        call.late_digest = outcome.digest
         state.mark("late.verified")
         return True
     return False
@@ -147,6 +156,7 @@ def receive(state: Checkpoint, call: Invocation, outcome: Outcome, now: int):
     call.stage, call.received_us = "received", now
     call.result = outcome.result
     call.error = outcome.result.get("error", "")
+    call.receipt_digest = outcome.digest
     call.result_digest = fingerprint(call.result)
     task.status = "running"
     state.mark(f"{call.kind}.received")
