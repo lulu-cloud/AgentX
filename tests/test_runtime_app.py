@@ -1,0 +1,166 @@
+"""Read-only application bridges, tested without model access or external data."""
+
+from dataclasses import replace
+from io import StringIO
+
+import pytest
+from memory_checks import command
+from pydantic import ValidationError
+from test_study import report, write_plan
+
+from agentx._evidence_example import example_reader, fake
+from agentx.evidence.service import EvidenceService
+from agentx.evidence.store import Journal
+from agentx.llm import FakeModel
+from agentx.memory import Memory
+from agentx.memory_demo import CASE, LESSON, NOTES, OWNER, SLOT
+from agentx.memory_demo import disposable as memory_db
+from agentx.memory_sources import Sources
+from agentx.memory_sql import SQLStore
+from agentx.observability import Observability
+from agentx.research.demo import disposable, example_inputs, example_proposal
+from agentx.research.service import Research
+from agentx.runtime_memory import Experiences
+from agentx.study.materials import PackageReader
+from agentx.study_tools import (
+    Documents,
+    Empty,
+    EvidenceRef,
+    Period,
+    PriorResearch,
+    Search,
+    Section,
+)
+
+pytestmark = pytest.mark.asyncio
+
+
+async def test_allowed_rows_only_full_location_period_and_revocation(tmp_path):
+    report_data = report()
+    first, other = (p["ref"] for p in report_data["passages"])
+    path = write_plan(tmp_path, report_data)
+    reader = PackageReader(path, allow_model=True)
+    with pytest.raises(PermissionError):
+        Documents(reader, (other,))
+    with pytest.raises(PermissionError):
+        Documents(PackageReader(path, allow_model=False), (first,))
+    docs = Documents(reader, reader.review.incoming)
+    rows = await docs.search_document(Search(keyword="需求"))
+    assert len(rows) == 1 and "执行命令" in rows[0].summary
+    assert "11.pdf#page=2&paragraph=1" in rows[0].summary
+    assert rows == await docs.read_section(Section(ref=first, radius=3))
+    assert not await docs.search_document(Search(keyword="UNSELECTED"))
+    assert not docs.section(other, 1)
+    assert not await docs.query_timeseries(Period(period="2026Q3"))
+    (amount,) = await docs.query_metrics(Period())
+    assert "142.20 元" in amount.summary
+    (price,) = await docs.query_timeseries(Period())
+    assert "2026-03-24" in price.summary and "lineage" in price.detail
+    (header,) = await docs.list_reports(Empty())
+    assert await docs.verify((*rows, price, amount, header))
+    assert not await docs.verify((replace(amount, version="wrong"),))
+    assert not await docs.verify((replace(rows[0], summary="another report"),))
+    assert len(docs.tools(financial=False)) == 3
+    assert len(docs.tools()) == 5
+    with pytest.raises(ValidationError):
+        Section(ref=first, radius=4)
+    with pytest.raises(ValidationError):
+        Section(ref=first, path="unrelated")
+    reader.allow_model = False
+    with pytest.raises(PermissionError):
+        await docs.verify(rows)
+    reader.allow_model = True
+    path.write_text("{}")
+    with pytest.raises(ValueError):
+        await docs.search_document(Search(keyword="需求"))
+
+
+async def test_memory_two_paths_same_grant_and_no_use_record():
+    async with memory_db() as sessions, Observability(stream=StringIO()) as obs:
+        sources = Sources(CASE, notes=NOTES)
+        app = Memory(SQLStore(sessions), sources, obs, OWNER)
+        ref = await sources.pin("note", "guide", 1)
+        await app.write(command("propose", refs=(ref,), content=LESSON))
+        adapter = Experiences(app, SLOT.scene, "sample")
+        assert not await adapter.recall("索引未命中")
+        await app.write(command("approve", 1))
+        (hit,) = await adapter.recall("索引未命中")
+        assert LESSON.limits in hit.summary
+        assert "模拟审核" in hit.summary
+        fresh = Experiences(app, SLOT.scene, "sample")
+        assert not await fresh.verify((hit,))
+        tool = adapter.tool()
+        assert (hit,) == await tool.invoke(tool.parameters(question="补看附录"))
+        assert await adapter.verify((hit,))
+        assert not await adapter.verify((replace(hit, ref="different"),))
+        with pytest.raises(ValidationError):
+            tool.parameters(question="索引", scene="unrelated")
+        assert len(await app.history(SLOT)) == 2
+        sources.revoked.add("guide")
+        assert not await adapter.recall("检索")
+        assert not await adapter.verify((hit,))
+
+
+async def test_prior_dossier_rechecks_version_and_authority():
+    reader = example_reader()
+    case = example_inputs(reader)
+    async with disposable() as sessions, Observability(stream=StringIO()) as obs:
+        await EvidenceService(reader, Journal(sessions), fake(), obs).register(case.reviews[0])
+        app = Research(sessions, obs)
+        await app.update(case, FakeModel(example_proposal))
+        history, (state,) = await app.read(case)
+        adapter = PriorResearch(app, case, expected_digest=state.digest)
+        (prior,) = await adapter.get_research_state(Empty())
+        assert state.view in prior.summary
+        ref = next(iter(history.entries))
+        (doc,) = await adapter.get_evidence(EvidenceRef(ref="evidence." + ref))
+        assert doc.ref in prior.summary and history.entries[ref].source.excerpt in doc.summary
+        assert not await adapter.get_evidence(EvidenceRef(ref="evidence.unknown"))
+        assert await adapter.verify((prior, doc))
+        assert not await adapter.verify((replace(doc, version="mismatch"),))
+        with pytest.raises(PermissionError):
+            await PriorResearch(app, case, expected_digest="wrong").get_research_state(Empty())
+        reader.allow_model = False
+        with pytest.raises(PermissionError):
+            await adapter.verify((prior,))
+
+
+@pytest.mark.parametrize(
+    ("mode", "tools", "terminal"),
+    [
+        ("approve", 1, "completed"),
+        ("decline", 0, "insufficient_information"),
+        ("change", 0, "insufficient_information"),
+        ("interactive", 1, "completed"),
+    ],
+)
+async def test_demo_approval_binds_current_version(monkeypatch, mode, tools, terminal):
+    from agentx import runtime_demo
+
+    answers = iter(("白班", "y"))
+
+    async def answer():
+        return next(answers)
+
+    monkeypatch.setattr(runtime_demo, "_line", answer)
+    result = await runtime_demo.demo(mode)
+    assert result.status.value == terminal
+    assert (result.budget.questions, result.budget.calls, result.budget.tools) == (2, 3, tools)
+    requests = [e.reason for e in result.events if e.kind == "human.requested"]
+    assert requests == ["clarification", "approval"]
+    assert result.tasks[0].refs == (
+        ("manual.2" if mode == "interactive" else "manual.9",) if tools else ()
+    )
+    if mode == "change":
+        assert any(e.reason == "stale_or_denied" for e in result.events)
+
+
+async def test_demo_cancel_on_empty(monkeypatch):
+    from agentx import runtime_demo
+
+    async def stop():
+        return ""
+
+    monkeypatch.setattr(runtime_demo, "_line", stop)
+    result = await runtime_demo.demo("interactive")
+    assert result.status.value == "cancelled" and result.budget.tools == 0

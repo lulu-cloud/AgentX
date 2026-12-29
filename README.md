@@ -8,6 +8,12 @@ AgentX 是独立的智能体平台，首个应用是股票研究。它要能接�
 
 第五轮在 Phase 2 中增加[邻段、有限补读和历史证据选择](docs/READING.md)。[第五轮工程评审](docs/reviews/round-05.md)区分已提交结果、离线重验和仍保留的失败。运行 `uv run --locked --offline python tests/reading_walkthrough.py` 可以看到四段输入如何只产生一条证据。合成演示不会调用真实服务。
 
+## 第九轮 · 谁来决定下一步，谁可以批准
+
+[Phase 5A](docs/RUNTIME.md) 的进程内执行循环已接入模型、受控工具、共享预算和人机协同。先在仓库根目录执行 `uv sync --locked` 和 `uv run --no-sync python -m agentx.runtime_demo --mode interactive`。依次填写“收尾班”和 `y`，可观察澄清、单次确认、工具调用和引用。换成 `--mode change` 可以看到批准期间资料换版为何会拒绝执行。示例完全离线。
+
+[架构取舍](docs/adr/0012-runtime.md) · [验收状态](docs/STATUS.md) · [可靠性分期](docs/ROADMAP.md#phase-5b)
+
 ## 第八轮 · 没写主题时，哪条记忆该排在前面
 
 默认调用 `Memory.recall` 时，程序先检查范围、版本和来源，再用本地 BM25 为合规材料打分。只在两份材料中都出现的词，区分能力通常弱于指向其中一份的词。默认下限为 0.6，明确指定的主题和身份偏好另有规则。没有新增依赖、模型下载、常驻索引或后台服务。
@@ -33,7 +39,7 @@ uv run --locked --offline python -m agentx.memory_demo
 uv run --locked --offline pytest -qs tests/test_memory_retrieval.py
 ```
 
-第一条展示 v1 候选到 v6 归档。撤权之前可查看 6 版历史，撤权后连旧正文也不可读。第二条核对不同用户、场景、版本和预算下的完整命中集合。[ADR 0010](docs/adr/0010-memory.md)解释为何提前接入一次模型提案。当前没有后台治理、完整聊天、Working Memory、Agent Runtime 或生产部署。
+第一条展示 v1 候选到 v6 归档。撤权之前可查看 6 版历史，撤权后连旧正文也不可读。第二条核对不同用户、场景、版本和预算下的完整命中集合。[ADR 0010](docs/adr/0010-memory.md)解释为何提前接入一次模型提案。第九轮已接入任务内 Working Memory。后台治理、完整聊天与生产部署尚未实现。
 
 ## 第六轮 · 同一个研究问题如何继续
 
@@ -61,7 +67,7 @@ uv run --locked --offline python -m agentx.evidence_demo --wrong-quote --trace
 
 - [跟着一次业务执行读源码](docs/EVIDENCE.md)包含输入、实际 Prompt、JSON Schema、失败修正、数据库和另获付费授权后才可使用的 HTTP 入口。
 - [DataX 四份合成样例回归](tests/test_datax_sample.py)使用固定提供方版本，单独验证旧价 20 与新指标输入 21。运行 `uv run --locked --offline pytest -q tests/test_datax_sample.py`，无需安装 DataX。
-- [持续研究与按需阅读](docs/adr/0007-continuous-research.md)是后续架构。第一版档案见 [ADR 0009](docs/adr/0009-research-state.md)。当前没有实时接入、监测、动态检索、Agent Runtime 或交易能力。
+- [持续研究与按需阅读](docs/adr/0007-continuous-research.md)是后续架构。第一版档案见 [ADR 0009](docs/adr/0009-research-state.md)。当前可以在固定任务内由模型按需选工具，未实现实时接入、监测、动态规划或交易能力。
 
 ## 一次模拟研究的日志和 Trace
 
