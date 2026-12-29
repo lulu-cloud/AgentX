@@ -2,7 +2,7 @@
 
 每个阶段可以拆成多个独立任务。以下列出直接前置条件，前置阶段的全部约束继续有效。进入下一阶段还需独立 Review 通过及负责人明确下达任务。评审编号见 [Phase 0](reviews/phase-00.md)、[Phase 0.1](reviews/phase-00.1.md)、[Phase 1](reviews/phase-01.md) 和 [Phase 1.5](reviews/phase-01.5.md) 记录。
 
-**当前授权止于第十轮 Phase 5B。** 负责人已验收第九轮并暂跳过 5A.5。Research Monitor、Planner、Critic 和独立评测项目仍需另行授权。
+**当前授权止于第十轮 Phase 5B。** 负责人已验收第九轮并暂跳过 5A.5。第十轮运行版已通过[独立复审与隔离验证](reviews/round-10.md)，等待负责人验收。Research Monitor、Planner、Critic 和独立评测项目仍需另行授权。
 
 ## Phase 0 · 工程初始化
 

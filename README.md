@@ -8,9 +8,9 @@ AgentX 是独立的智能体平台，首个应用是股票研究。它要能接�
 
 第五轮在 Phase 2 中增加[邻段、有限补读和历史证据选择](docs/READING.md)。[第五轮工程评审](docs/reviews/round-05.md)区分已提交结果、离线重验和仍保留的失败。运行 `uv run --locked --offline python tests/reading_walkthrough.py` 可以看到四段输入如何只产生一条证据。合成演示不会调用真实服务。
 
-## 第十轮 · 任务被杀掉后怎样继续
+## 第十轮 · 进程被强制终止后，任务从哪一步继续
 
-[Phase 5B 可靠入口](docs/RECOVERY.md)通过宿主注入的存储重新发现运行，接着处理已登记的调用、澄清与审批。同一份预留一直保留到能够核销。对外部执行结果没有把握时会停下来。先用 `uv sync --locked` 和 `uv run --no-sync pytest -q tests/test_reliable_runtime.py` 离线检查，再看[隔离 MySQL 与强杀实验](docs/RECOVERY.md#faults)。[架构取舍](docs/adr/0013-reliable-runtime.md)和[当前进度](docs/STATUS.md)单列。没有新增真实模型或生产访问。
+[Phase 5B 可靠入口](docs/RECOVERY.md)通过宿主注入的存储重新发现运行，接着处理已登记的调用、澄清与审批。同一份预留一直保留到能够核销。对外部执行结果没有把握时会停下来。先用 `uv sync --locked` 和 `uv run --no-sync pytest -q tests/test_reliable_runtime.py` 离线检查，再看[隔离 MySQL 与强杀实验](docs/RECOVERY.md#faults)。[架构取舍](docs/adr/0013-reliable-runtime.md)、[独立复审与故障实验范围](docs/reviews/round-10.md)和[当前进度](docs/STATUS.md)单列。没有新增真实模型或生产访问。
 
 ## 第九轮 · 谁来决定下一步，谁可以批准
 
