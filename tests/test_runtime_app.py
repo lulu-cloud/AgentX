@@ -11,7 +11,7 @@ from test_study import report, write_plan
 from agentx._evidence_example import example_reader, fake
 from agentx.evidence.service import EvidenceService
 from agentx.evidence.store import Journal
-from agentx.llm import FakeModel
+from agentx.llm import FakeModel, decode, encode
 from agentx.memory import Memory
 from agentx.memory_demo import CASE, LESSON, NOTES, OWNER, SLOT
 from agentx.memory_demo import disposable as memory_db
@@ -20,8 +20,9 @@ from agentx.memory_sql import SQLStore
 from agentx.observability import Observability
 from agentx.research.demo import disposable, example_inputs, example_proposal
 from agentx.research.service import Research
+from agentx.runtime import Runtime, Status, Task
 from agentx.runtime_memory import Experiences
-from agentx.study.materials import PackageReader
+from agentx.study.materials import PackageReader, ReportHeader
 from agentx.study_tools import (
     Documents,
     Empty,
@@ -33,6 +34,57 @@ from agentx.study_tools import (
 )
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.mark.parametrize("kind", ["search_document", "query_timeseries", "query_metrics"])
+async def test_bare_year_is_rejected_before_dispatch_and_correctable_from_schema(
+    tmp_path, kind
+):
+    reader = PackageReader(write_plan(tmp_path, report()), allow_model=True)
+    tools = Documents(reader, reader.review.incoming).tools()
+    header = ReportHeader.model_json_schema()["properties"]["period"]["enum"]
+    seen = []
+
+    def propose(request):
+        data = decode(request.data)
+        seen.append(data)
+        step = len(seen)
+        if step == 3:
+            return dict(
+                action="finish",
+                answer="checked",
+                refs=data["feedback"][0]["refs"],
+                calls=[],
+                question="",
+                options=[],
+                reason="",
+            )
+        args = dict(period="2025" if step == 1 else "2025FY")
+        if kind == "search_document":
+            args["keyword"] = "需求"
+        return dict(
+            action="tools",
+            answer="",
+            refs=[],
+            calls=[dict(name=kind, arguments=encode(args))],
+            question="",
+            options=[],
+            reason="",
+        )
+
+    runtime = Runtime(FakeModel(propose), tools)
+    plan = Task("period", "核对报告", (kind,), require_refs=True)
+    result = await runtime.wait(runtime.submit((plan,)))
+    assert result.status == Status.COMPLETED
+    assert result.budget.calls == 3 and result.budget.tools == 1
+    assert len(seen) == 3 and len(result.tasks[0].refs) == 1
+    for data in seen:
+        (spec,) = data["tools"]
+        period = spec["parameters"]["properties"]["period"]
+        assert set(period["enum"]) == {"all", *header}
+    (rejected,) = seen[1]["feedback"]
+    assert rejected["status"] == "invalid_arguments" and rejected["arguments"] is None
+    assert seen[2]["feedback"][0]["status"] == "ok"
 
 
 async def test_allowed_rows_only_full_location_period_and_revocation(tmp_path):

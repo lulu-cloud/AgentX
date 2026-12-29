@@ -45,6 +45,8 @@ result = await runtime.wait(run_id)
 
 每轮先重建快照。`initial` 是最初资料，`items` 是仍可访问的内容，`feedback` 关联最近一次工具批的参数、结果、编号与引用，`previous` 保留早先动作索引，`human` 存放澄清。`selection` 给出输入字节、原始候选字节、召回项、收起明细和重新展开项。信息密度因语言、工具协议、模型而异，字节预算与真实 token 回执分列。可在受控测试中包裹 Provider 查看 Request，生产日志禁止记录请求内容。
 
+三个支持报告期过滤的研究工具与 [ReportHeader](../src/agentx/study/materials.py) 共用 `ReportPeriod`。可省略 `period` 查获准的所有期间，也可以传 `all` 或完整期间。只给年份会在执行前收到 `invalid_arguments`。Schema 列出的是数据契约能表达的值，实际可读范围由授权材料决定。用 `list_reports` 核对当前目录，缺记录不代表公司未披露。
+
 模型每轮只提交一个 [Action](../src/agentx/runtime/contracts.py)。`tools` 携带一个或多个名称和 JSON 参数字符串。`ask_human` 携带问题、理由和候选选项。`finish` 与 `insufficient` 携带候选回答和具体来源。未使用字段必须为空。模型没有批准、提升权限或增加预算的动作。
 
 推荐用 `async with Observability(...) as obs` 传入同一个实例。受控 Span 名称包含 `runtime.run`、`runtime.task`、`runtime.context`、`runtime.model`、`runtime.human` 和 `runtime.tool`。通过 run、task、attempt、call 编号与内存事件关联。事件记录工具名和指纹，不保存参数原文、问题、回答或异常正文。导出失败不参与业务控制。

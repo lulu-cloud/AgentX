@@ -6,7 +6,7 @@ research identity, cut-off, policy, source version or SQL query crosses this bou
 
 import asyncio
 import contextvars
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field
 
@@ -16,7 +16,7 @@ from agentx.llm import decode, encode, fingerprint
 from agentx.research.context import Inputs
 from agentx.research.service import Research
 from agentx.runtime.contracts import Item, Tool
-from agentx.study.materials import PackageReader
+from agentx.study.materials import PackageReader, ReportPeriod
 
 
 async def _local_read(fn, *args):
@@ -47,7 +47,7 @@ class Empty(Frozen):
 
 
 class Period(Frozen):
-    period: Annotated[str, Field(max_length=16)] = "all"
+    period: Literal["all", ReportPeriod] = "all"
 
 
 class Search(Period):
@@ -208,7 +208,7 @@ class Documents:
             ),
             Tool(
                 "search_document",
-                "按原文或章节子串检索，空格分词取并集，最多6段。period 缺省 all。",
+                "原文或章节子串检索，空格分词取并集，最多6段。period 用完整报告期，缺省 all。",
                 Search,
                 self.search_document,
             ),

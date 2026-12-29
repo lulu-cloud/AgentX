@@ -106,6 +106,10 @@ type Retrospective = Annotated[Literal[True], BeforeValidator(_boolean)]
 type NonSimulated = Annotated[Literal[False], BeforeValidator(_boolean)]
 
 
+# Reuse the exact wire values when filtering an authorized report package.
+ReportPeriod = Literal["2025FY", "2026Q1", "2026H1", "2026Q3"]
+
+
 class ReportHeader(Frozen):
     """Only immutable identity and timing fields survive package construction."""
 
@@ -113,7 +117,7 @@ class ReportHeader(Frozen):
     symbol: Symbol
     company: Label
     document: Annotated[str, Field(pattern=r"^[0-9]{1,20}$")]
-    period: Literal["2025FY", "2026Q1", "2026H1", "2026Q3"]
+    period: ReportPeriod
     effective_on: date
     disclosed_on: date
     cutoff: date
