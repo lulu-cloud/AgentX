@@ -347,3 +347,51 @@ async def test_active_runs_and_attempt_state_are_independent_and_released():
     assert left.tasks[0].refs == ("p1",) and right.tasks[0].refs == ("p2",)
     gc.collect()
     assert ref() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["model", "tool"])
+@pytest.mark.parametrize("first", ["deadline", "cancel"])
+async def test_single_call_timeout_and_run_cancel_never_interrupt_async_cleanup(target, first):
+    entered = asyncio.Event()
+    draining = asyncio.Event()
+    release = asyncio.Event()
+    history = []
+
+    async def block():
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            history.append("closing")
+            draining.set()
+            await release.wait()
+            history.append("closed")
+
+    class Model(FakeModel):
+        async def generate(self, request):
+            if target == "model":
+                await block()
+            return await super().generate(request)
+
+    async def tool(args):
+        await block()
+
+    model = Model(lambda _: batch(read()))
+    runtime = Runtime(model, (replace(BASE, invoke=tool, timeout_s=0.05),))
+    rid = runtime.submit((PLAN,), limits=Limits(model_timeout_s=0.05))
+    async with asyncio.timeout(3):
+        await entered.wait()
+        if first == "cancel":
+            assert runtime.cancel(rid)
+        await draining.wait()
+        if first == "deadline":
+            assert runtime.cancel(rid)
+        await asyncio.sleep(0.075)
+        assert runtime.get_result(rid) is None
+        release.set()
+        result = await runtime.wait(rid)
+    assert result.status == Status.CANCELLED
+    assert history == ["closing", "closed"]
+    assert result.budget.calls == 1 and result.budget.tools == (target == "tool")
+    assert result.budget.held_tokens == (65_536 if target == "model" else 0)

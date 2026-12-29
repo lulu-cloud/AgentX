@@ -5,6 +5,7 @@ research identity, cut-off, policy, source version or SQL query crosses this bou
 """
 
 import asyncio
+import contextvars
 from typing import Annotated
 
 from pydantic import Field
@@ -16,6 +17,29 @@ from agentx.research.context import Inputs
 from agentx.research.service import Research
 from agentx.runtime.contracts import Item, Tool
 from agentx.study.materials import PackageReader
+
+
+async def _local_read(fn, *args):
+    """Keep the concurrency slot until a bounded read of the pinned files has ended.
+
+    A thread cannot be stopped by cancelling its asyncio waiter. Discard late
+    results and propagate cancellation only after the underlying worker exits.
+    """
+    loop = asyncio.get_running_loop()
+    work = loop.run_in_executor(None, contextvars.copy_context().run, fn, *args)
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            try:
+                await asyncio.shield(work)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not work.cancelled():
+            work.exception()
+        raise
 
 
 class Empty(Frozen):
@@ -127,19 +151,19 @@ class Documents:
         )
 
     async def list_reports(self, args: Empty):
-        return self._reports(await asyncio.to_thread(self._read))
+        return self._reports(await _local_read(self._read))
 
     async def query_metrics(self, args: Period):
         return tuple(
             self._item(s)
-            for s in await asyncio.to_thread(self._matching, args.period)
+            for s in await _local_read(self._matching, args.period)
             if s.fact and s.slot.startswith("f.")
         )
 
     async def query_timeseries(self, args: Period):
         return tuple(
             self._item(s)
-            for s in await asyncio.to_thread(self._matching, args.period)
+            for s in await _local_read(self._matching, args.period)
             if s.fact and not s.slot.startswith("f.")
         )
 
@@ -147,7 +171,7 @@ class Documents:
         terms = args.keyword.casefold().split()
         return tuple(
             self._item(s)
-            for s in await asyncio.to_thread(self._matching, args.period)
+            for s in await _local_read(self._matching, args.period)
             if s.passage and any(t in (s.section + " " + s.passage).casefold() for t in terms)
         )[:6]
 
@@ -172,7 +196,7 @@ class Documents:
         return tuple(self._item(s) for s in selected)
 
     async def read_section(self, args: Section):
-        return await asyncio.to_thread(self.section, args.ref, args.radius)
+        return await _local_read(self.section, args.ref, args.radius)
 
     def tools(self, *, financial: bool = True) -> tuple[Tool, ...]:
         result = (
@@ -213,7 +237,7 @@ class Documents:
         return result
 
     async def verify(self, items: tuple[Item, ...]) -> bool:
-        rows = await asyncio.to_thread(self._read)
+        rows = await _local_read(self._read)
         return set(items) <= set(self._reports(rows)) | {self._item(s) for s in rows}
 
 

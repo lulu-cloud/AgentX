@@ -17,7 +17,7 @@ from agentx.runtime.contracts import (
     Tool,
     checked_items,
 )
-from agentx.runtime.lifecycle import Run, Step
+from agentx.runtime.lifecycle import Run, Step, call_once
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,7 +237,7 @@ class ToolExecutor:
         try:
             with run.obs.span("runtime.tool", call_id=ready.call_id, retry_of=previous):
                 async with asyncio.timeout(tool.timeout_s) as timeout:
-                    raw = await tool.invoke(ready.params)
+                    raw = await call_once(tool.invoke(ready.params))
                 if timeout.expired() or monotonic() - started >= tool.timeout_s:
                     raise TimeoutError
                 run.check()

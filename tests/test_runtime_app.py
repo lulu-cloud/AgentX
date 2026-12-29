@@ -164,3 +164,42 @@ async def test_demo_cancel_on_empty(monkeypatch):
     monkeypatch.setattr(runtime_demo, "_line", stop)
     result = await runtime_demo.demo("interactive")
     assert result.status.value == "cancelled" and result.budget.tools == 0
+
+
+@pytest.mark.parametrize("late_error", [False, True])
+async def test_reader_cancellation_keeps_slot_until_worker_stops(
+    tmp_path, monkeypatch, late_error
+):
+    import asyncio
+    import threading
+
+    reader = PackageReader(write_plan(tmp_path, report()), allow_model=True)
+    docs = Documents(reader, reader.review.incoming)
+    entered = asyncio.Event()
+    release = threading.Event()
+    exited = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def blocking(period):
+        loop.call_soon_threadsafe(entered.set)
+        try:
+            assert release.wait(timeout=4)
+            if late_error:
+                raise ValueError("discarded")
+            return ()
+        finally:
+            exited.set()
+
+    monkeypatch.setattr(docs, "_matching", blocking)
+    read = asyncio.create_task(docs.query_metrics(Period()))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        for _ in range(2):
+            read.cancel()
+            await asyncio.sleep(0)
+            assert not read.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await read
+    assert exited.is_set()

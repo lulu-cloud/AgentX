@@ -7,7 +7,7 @@ from agentx.llm import ModelError, Provider, Reply, Request
 from agentx.runtime.budget import Exhausted
 from agentx.runtime.context import WorkingMemory
 from agentx.runtime.contracts import Action, Task, Tool, parse_action
-from agentx.runtime.lifecycle import Run, Status, Step, now
+from agentx.runtime.lifecycle import Run, Status, Step, call_once, now
 from agentx.runtime.tools import ToolExecutor
 
 
@@ -23,7 +23,7 @@ async def _decide(run: Run, step: Step, provider: Provider, request: Request) ->
         with run.obs.span("runtime.model", call_id=call_id) as usage:
             duration = run.limits.model_timeout_s
             async with asyncio.timeout(duration) as timer:
-                reply = await provider.generate(request)
+                reply = await call_once(provider.generate(request))
             if type(reply) is not Reply:
                 raise ModelError("response")
             try:

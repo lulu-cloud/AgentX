@@ -2,6 +2,7 @@
 
 import asyncio
 import secrets
+from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -11,6 +12,34 @@ from time import monotonic
 from agentx.observability import Observability
 from agentx.runtime.budget import Budget, Exhausted, Ledger
 from agentx.runtime.contracts import Limits, Task, _text
+
+
+async def call_once[T](operation: Awaitable[T]) -> T:
+    """Deliver at most one cancellation to a cooperative adapter.
+
+    A per-call timeout and a run cancellation may overlap. Keep the adapter
+    alive through its async cleanup. Eager entry keeps the dispatch adjacent
+    to the admission check, without changing the loop's task factory.
+    """
+
+    async def invoke():
+        return await operation
+
+    job = asyncio.eager_task_factory(asyncio.get_running_loop(), invoke())
+    try:
+        return await asyncio.shield(job)
+    except asyncio.CancelledError:
+        if not job.done() and not job.cancelling():
+            job.cancel()
+        while not job.done():
+            try:
+                # Unlike gather, wait never forwards a second cancellation.
+                await asyncio.wait((job,))
+            except asyncio.CancelledError:
+                continue
+        if not job.cancelled():
+            job.exception()
+        raise
 
 
 class Status(StrEnum):
