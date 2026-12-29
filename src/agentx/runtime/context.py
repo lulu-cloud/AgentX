@@ -17,11 +17,13 @@ Use only the tools shown with the stated arguments. Request 1-8 independent read
 calls, or a single call requiring approval. Use feedback and current items before
 repeating a call. Details may be omitted. Reopen a source by calling an appropriate
 tool again. Remaining calls include this decision. Choose finish when supported, or
-insufficient when material is missing. Cite exact item ref values in refs. For an
-important unresolved ambiguity, ask the human a clear question and state why.
+insufficient when material is missing. For an important unresolved ambiguity,
+ask the human a clear question and state why.
 For a text response, return the specified action object. All fields required. Unused fields
 must be empty strings or lists. tools uses calls[{name, arguments (JSON object string)}].
-finish and insufficient use answer and refs. ask_human uses question, options, reason.
+Only finish and insufficient use answer and refs. Cite exact item ref values there.
+ask_human uses question, options and reason. For both ask_human and tools, set
+refs to [] and answer to "" even if a known source led to the question or tool call.
 Answer in the language of the task. Do not supply hidden reasoning."""
 
 

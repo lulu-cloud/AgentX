@@ -177,6 +177,30 @@ async def test_direct_decisions_and_mixed_or_out_of_scope_actions(proposal, reas
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["ask_human", "tools"])
+async def test_nonterminal_proposal_with_visible_citation_never_reaches_host_or_tool(kind):
+    instructions = []
+
+    def propose(req):
+        instructions.append(req.instructions)
+        if len(instructions) == 1:
+            return batch(read())
+        assert decode(req.data)["items"][0]["ref"] == "p1"
+        if kind == "ask_human":
+            return action(kind, question="Which day?", reason="Check hours", refs=["p1"])
+        return action(kind, calls=[read(2)], refs=["p1"])
+
+    result = await execute(FakeModel(propose), human_timeout_s=0.1)
+    assert result.status == Status.FAILED and result.reason == "invalid_output"
+    assert result.budget.calls == 2 and result.budget.tools == 1
+    assert not result.budget.questions and not result.tasks[0].refs
+    assert not any(event.kind == "human.requested" for event in result.events)
+    assert 'For both ask_human and tools, set refs to [] and answer to ""' in " ".join(
+        instructions[-1].split()
+    )
+
+
+@pytest.mark.asyncio
 async def test_missing_required_citation_is_not_an_answer():
     plan = replace(PLAN, require_refs=True)
     assert (await execute(Script(action()), plan=plan)).reason == "invalid_refs"
