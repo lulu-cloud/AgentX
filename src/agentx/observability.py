@@ -29,6 +29,7 @@ _MODULES = {
     "memory.authorize": "agentx.memory",
     "memory.audit": "agentx.memory",
     "memory.recall": "agentx.memory",
+    "memory.rank": "agentx.memory",
     "memory.trim": "agentx.memory",
     "memory.write": "agentx.memory",
     "memory.commit": "agentx.memory",
@@ -67,6 +68,11 @@ class Usage:
     input_tokens: int | None = None
     output_tokens: int | None = None
     business_decision: str | None = None
+    algorithm: str | None = None
+    fallback: str | None = None
+    eligible: int | None = None
+    filtered: int | None = None
+    returned: int | None = None
 
 
 @dataclass(slots=True)
@@ -269,6 +275,28 @@ class Observability:
                     )
                 ):
                     fields["business_decision"] = decision
+                if operation == "memory.recall":
+                    for name in ("eligible", "filtered", "returned"):
+                        count = getattr(usage, name, None)
+                        if type(count) is int and 0 <= count < 1 << 31:
+                            fields[name] = count
+                    algorithm = getattr(usage, "algorithm", None)
+                    if type(algorithm) is str and algorithm in (
+                        "rules-v1",
+                        "baseline-v1",
+                        "bm25-v1",
+                        "embedding-v1",
+                        "hybrid-v1",
+                    ):
+                        fields["algorithm"] = algorithm
+                    fallback = getattr(usage, "fallback", None)
+                    if type(fallback) is str and fallback in (
+                        "unknown_ranker",
+                        "invalid_scores",
+                        "missing_dependency",
+                        "scoring_error",
+                    ):
+                        fields["fallback"] = fallback
                 self._finish(operation, frame.span, fields, started_ns + elapsed_ns)
 
     def _finish(self, operation: str, span: Span | None, fields: dict, ended_ns: int) -> None:

@@ -27,7 +27,19 @@ from agentx.memory.model import (
     Slot,
     Store,
 )
-from agentx.memory.retrieval import Excluded, Query, Recall, outside, rank, specificity, trim
+from agentx.memory.ranking import Baseline, Ranker
+from agentx.memory.retrieval import (
+    Candidate,
+    Excluded,
+    Query,
+    Recall,
+    RetrievalStats,
+    eligible,
+    outside,
+    rank,
+    specificity,
+    trim,
+)
 from agentx.observability import Observability
 
 
@@ -44,11 +56,13 @@ class Memory:
         access: Access,
         *,
         clock: Callable[[], datetime] = _now,
+        ranker: Ranker | None = None,
     ):
         self._store, self._authority, self._obs = store, authority, obs
         self._access = Access.model_validate(access)
         self._scope = self._access.scope
         self._clock = clock
+        self._ranker = Baseline() if ranker is None else ranker
 
     def _authorize(self):
         self._authority.authorize(self._access)
@@ -144,7 +158,7 @@ class Memory:
             )
 
     async def recall(self, query: Query, *, share: bool = False) -> Recall:
-        with self._obs.span("memory.recall"):
+        with self._obs.span("memory.recall") as usage:
             started = monotonic_ns()
             query = Query.model_validate(query)
             self._authorize()
@@ -162,7 +176,8 @@ class Memory:
             # Build only a request-local index. Never fall back to a superseded version.
             heads = {e.slot: e for e in events}
             snapshot = {e.slot: e for e in events if e.at <= at}
-            candidates, excluded, proofs = [], [], []
+            checked: list[Candidate | Excluded] = []
+            proofs = []
             hidden = {}
             for slot, head in heads.items():
                 event = snapshot.get(slot)
@@ -180,9 +195,9 @@ class Memory:
                         reason = "denied"
                     else:
                         proofs.extend(guard.proofs)
-                        entry = rank(event, guard, query, at, now)
+                        entry = eligible(event, guard, query, at, now)
                         if not isinstance(entry, str):
-                            candidates.append(entry)
+                            checked.append(entry)
                             continue
                         reason = entry
                         if slot.kind != "identity":
@@ -194,18 +209,58 @@ class Memory:
                     or (not query.historical and not outside(head, query, now, now))
                 ):
                     hidden[slot.topic] = max(specificity(slot), hidden.get(slot.topic, -1))
-                excluded.append(Excluded(reason=reason, slot=visible_slot))
-            with self._obs.span("memory.trim"):
-                hits, context, size = trim(candidates, excluded, query, hidden)
+                checked.append(Excluded(reason=reason, slot=visible_slot))
             guard = Guard(self._authorize, tuple(proofs))
-            await self._store.verify(self._scope, tuple(heads.values()), guard, complete=True)
-            guard.check()
+
+            async def verify():
+                await self._store.verify(
+                    self._scope, tuple(heads.values()), guard, complete=True
+                )
+                guard.check()
+                if query.historical and query.as_of:
+                    return
+                # A slow local scorer can cross an expiry or a new preference's start.
+                end = self._clock()
+                if any(
+                    bool(outside(e, query, now, now)) != bool(outside(e, query, end, end))
+                    for e in heads.values()
+                    if e.slot.since or e.slot.until
+                ):
+                    raise Conflict("memory interval changed during read")
+
+            # Never pass a stale batch to the local scorer. Release all database locks
+            # before scoring and validate the full partition again before returning.
+            if query.question and any(
+                isinstance(c, Candidate) and c.event.slot.kind != "identity" for c in checked
+            ):
+                await verify()
+            with self._obs.span("memory.rank"):
+                before = monotonic_ns()
+                selected, excluded, algorithm, fallback = rank(checked, query, self._ranker)
+                rank_ms = (monotonic_ns() - before) / 1e6
+            with self._obs.span("memory.trim"):
+                hits, context, size, scores = trim(selected, excluded, query, hidden)
+            await verify()
+            filtered = sum(isinstance(c, Excluded) for c in checked)
+            stats = RetrievalStats(
+                algorithm=algorithm,
+                fallback=fallback,
+                rank_ms=rank_ms,
+                eligible=len(checked) - filtered,
+                filtered=filtered,
+                matched=len(selected),
+                returned=len(hits),
+            )
+            usage.algorithm, usage.fallback = algorithm, fallback
+            usage.eligible, usage.filtered, usage.returned = stats.eligible, filtered, len(hits)
             return Recall(
                 hits=hits,
                 excluded=tuple(excluded),
                 context=context,
                 bytes=size,
                 elapsed_ms=(monotonic_ns() - started) / 1e6,
+                scores=scores,
+                stats=stats,
             )
 
     async def write(

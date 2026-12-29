@@ -1,6 +1,17 @@
-# AgentX 当前进度 · 2026-12-28
+# AgentX 当前进度 · 2026-12-29
 
-**第七轮 Phase 4 运行版通过独立工程复审，等待负责人验收。** [工程评审与真实实验归档](reviews/round-07.md)记录各提交的验证结果、故障修复和真实实验限制。交付边界见 [ADR 0010](adr/0010-memory.md) 和[记忆实操](MEMORY.md)。
+## 第八轮 Phase 4.5 检索对照准备
+
+**首版保留第七轮默认检索，选型与独立评审待完成。** 基线为 [974848d6ce9b4894350c73762a3b62262f5aa28e](https://github.com/lulu-cloud/AgentX/commit/974848d6ce9b4894350c73762a3b62262f5aa28e)。尚未启动 Phase 5。
+
+- [Memory.recall](../src/agentx/memory/service.py) 先核对适用范围、版本和来源，再把本次合规的非身份材料交给[本地排序器](../src/agentx/memory/ranking.py)。身份偏好单独处理。打分前和返回前核验完整分区与原始依据，打分期间不占用数据库锁。未修改写入、数据库、模型调用或依赖。
+- 保留原关键词算法，增加可解释的 BM25，允许应用注入受信本地同步打分器。所注入的打分器缺少依赖、运行异常或返回无效分数时，整批回退 BM25 并标识原因。来源授权及存储失败不会触发排序回退。`Recall.scores` 与命中对应，分数不占用正文预算。`memory.rank` 计时，`memory.recall` 只增加受控算法、降级原因和计数。检索不计作使用。
+- 开发自测通过 Ruff、746 项离线测试和[六版演示](../src/agentx/memory_demo.py)。另用临时 SQLite 合成材料核对第七轮原版和当前 Baseline，240 组问题、场景、主题、分享、数量与字节组合的全部原结果字段除耗时外一致。
+- 新增[排序与故障测试](../tests/test_memory_ranking.py)和[原始投影测试](../tests/test_memory_review.py)。请独立复核撤权时序、身份例外、预算、候选可见范围及降级。真实检索对照、模型资源与缓存一致性、MySQL 和 CI 由协调方另验。
+
+## 第七轮验收
+
+**第七轮 Phase 4 运行版已由负责人验收。** [工程评审与真实实验归档](reviews/round-07.md)记录各提交的验证结果、故障修复和真实实验限制。交付边界见 [ADR 0010](adr/0010-memory.md) 和[记忆实操](MEMORY.md)。
 
 - [运行版 c881ba8b281c5f82e9eeeae20dcfa8da50841cee](https://github.com/lulu-cloud/AgentX/commit/c881ba8b281c5f82e9eeeae20dcfa8da50841cee) 关闭 8 项问题，协调方复验和 [GitHub Actions](https://github.com/lulu-cloud/AgentX/actions/runs/52335028558) 各通过 725 项离线和 26 项 MySQL 测试。
 - 16 次真实模型名额已用完，业务审核均为模拟。三组对照确认经验送达，未证实模型采用或回答改善。去掉显式主题的 3 题中仅 1 题完整集合正确。未启动 Phase 5。

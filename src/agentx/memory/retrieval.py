@@ -1,6 +1,6 @@
 """Rank a freshly rebuilt, permission-filtered set. The complete encoded hit is budgeted."""
 
-import re
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated
 
@@ -8,6 +8,8 @@ from pydantic import Field
 
 from agentx.llm import encode
 from agentx.memory.model import Content, Event, Frozen, Guard, Kind, Label, Moment, Ref, Slot
+from agentx.memory.ranking import Baseline, Document, Ranker, Scores, evaluate
+from agentx.memory.ranking import _terms as _terms
 
 
 class Query(Frozen):
@@ -39,19 +41,41 @@ class Excluded(Frozen):
     slot: Slot | None = None
 
 
+class RetrievalStats(Frozen):
+    algorithm: str
+    fallback: str | None
+    rank_ms: float
+    eligible: int
+    filtered: int
+    matched: int
+    returned: int
+
+
 class Recall(Frozen):
     hits: tuple[Hit, ...]
     excluded: tuple[Excluded, ...]
     context: str
     bytes: int
     elapsed_ms: float
+    scores: Scores = ()
+    stats: RetrievalStats | None = None
 
 
-def _terms(text):
-    terms = set(re.findall(r"[a-z0-9]{2,}", text.casefold()))
-    for word in re.findall(r"[一-鿿]+", text):
-        terms.update(word[i : i + 2] for i in range(len(word) - 1))
-    return terms
+@dataclass(frozen=True, slots=True)
+class Candidate:
+    event: Event
+    projection: str | None
+    past: bool
+
+    def document(self) -> Document:
+        e = self.event
+        return Document(
+            e.slot.topic,
+            e.slot.subject,
+            e.content.text if e.content else self.projection,
+            e.content.applies if e.content else "",
+            e.digest,
+        )
 
 
 def outside(event: Event, query: Query, at: datetime, now: datetime):
@@ -77,7 +101,7 @@ def specificity(slot: Slot):
     return sum(bool(v) for v in (slot.scene, slot.subject, slot.since or slot.until))
 
 
-def rank(event: Event, guard: Guard, query: Query, at: datetime, now: datetime):
+def eligible(event: Event, guard: Guard, query: Query, at: datetime, now: datetime):
     slot = event.slot
     past = query.historical and at < now
     if not event.content and query.subject:
@@ -89,10 +113,12 @@ def rank(event: Event, guard: Guard, query: Query, at: datetime, now: datetime):
             return "source_history"
         past = True
     projection = None if event.content else guard.proofs[0].text
-    body = event.content.text + event.content.applies if event.content else projection
-    matched = _terms(query.question) & _terms(slot.topic + " " + body)
-    if query.question and not matched and not query.topics and slot.kind != "identity":
-        return "no_keyword"
+    return Candidate(event, projection, past)
+
+
+def _entry(candidate: Candidate, query: Query, score: float | None, algorithm: str):
+    event = candidate.event
+    slot = event.slot
     why = ["confirmed" if event.content else "authorized_reference"]
     if slot.scene:
         why.append("scene")
@@ -100,34 +126,66 @@ def rank(event: Event, guard: Guard, query: Query, at: datetime, now: datetime):
         why.append("subject")
     if query.topics:
         why.append("topic")
-    if matched:
-        why.append("keyword")
+    if score is not None:
+        why.append(
+            {"embedding-v1": "similar", "hybrid-v1": "blended"}.get(algorithm, "keyword")
+        )
     if event.demoted:
         why.append("demoted")
-    if past:
+    if candidate.past:
         why.append("historical_only")
     hit = Hit(
         slot=slot,
         version=event.version,
         content=event.content,
-        projection=projection,
+        projection=candidate.projection,
         refs=event.refs,
-        historical=past,
+        historical=candidate.past,
         simulation=event.scope.simulation,
         why=tuple(why),
     )
-    order = (event.demoted, past, -specificity(slot), -len(matched), slot.digest)
-    return order, hit
+    order = (event.demoted, candidate.past, -specificity(slot), -(score or 0), slot.digest)
+    return order, hit, score
+
+
+def rank(checked: list[Candidate | Excluded], query: Query, ranker: Ranker):
+    # Relevance is computed after eligibility. Identity precedence uses the whole authorized
+    # set, independent of lexical matches and unavailable to the pluggable ranker.
+    docs = tuple(
+        c.document()
+        for c in checked
+        if isinstance(c, Candidate) and c.event.slot.kind != "identity"
+    )
+    algorithm, scores, fallback = evaluate(ranker, query.question, docs)
+    choices = iter(scores)
+    selected, excluded = [], []
+    for candidate in checked:
+        if isinstance(candidate, Excluded):
+            excluded.append(candidate)
+            continue
+        slot = candidate.event.slot
+        if slot.kind == "identity":
+            (score,) = Baseline().score(query.question, (candidate.document(),))
+            selected.append(_entry(candidate, query, score, Baseline.name))
+            continue
+        score = next(choices)
+        if score is None and query.question and not query.topics:
+            reason = "no_keyword" if algorithm == Baseline.name else "low_relevance"
+            excluded.append(Excluded(reason=reason, slot=slot))
+        else:
+            selected.append(_entry(candidate, query, score, algorithm))
+    selected.sort(key=lambda item: item[0])
+    return selected, excluded, algorithm, fallback
 
 
 def trim(candidates, excluded, query: Query, hidden: dict[str, int]):
     identities = {}
-    for order, hit in candidates:
+    for order, hit, _ in candidates:
         if hit.slot.kind == "identity":
             identities.setdefault(hit.slot.topic, []).append(order[2])
-    hits, counts, encoded = [], {}, []
+    hits, counts, encoded, scores = [], {}, [], []
     size = 2
-    for order, hit in sorted(candidates, key=lambda x: x[0]):
+    for order, hit, score in candidates:
         slot = hit.slot
         if slot.kind == "identity":
             if hidden.get(slot.topic, -1) >= specificity(slot):
@@ -150,9 +208,10 @@ def trim(candidates, excluded, query: Query, hidden: dict[str, int]):
             reason = "byte_budget"
         else:
             hits.append(hit)
+            scores.append(score)
             counts[slot.kind] = counts.get(slot.kind, 0) + 1
             encoded.append(blob)
             size += cost
             continue
         excluded.append(Excluded(reason=reason, slot=slot))
-    return tuple(hits), "[" + ",".join(encoded) + "]", size
+    return tuple(hits), "[" + ",".join(encoded) + "]", size, tuple(scores)

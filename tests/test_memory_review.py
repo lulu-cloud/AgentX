@@ -1,4 +1,4 @@
-"""Round 7 regression cases. All readers, evidence and models use synthetic inputs."""
+"""Memory regression cases. All readers, evidence and models use synthetic inputs."""
 
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -40,11 +40,44 @@ async def study():
         await registry.register(initial.reviews[0])
         await app.update(initial, FakeModel(example_proposal))
 
-        def bind(inputs, *, notes=(), adapter=Sources):
+        def bind(inputs, *, notes=(), adapter=Sources, ranker=None):
             sources = adapter(CASE, app, studies=(inputs,), notes=notes)
-            return Memory(SQLStore(sessions), sources, obs, OWNER), sources
+            return Memory(SQLStore(sessions), sources, obs, OWNER, ranker=ranker), sources
 
         yield bind, initial, reader, registry, app
+
+
+async def test_current_and_historical_projection_must_qualify_before_scoring():
+    seen = []
+
+    class Local:
+        name = "embedding-v1"
+
+        def score(self, question, docs):
+            seen.extend(docs)
+            return (1.0,) * len(docs)
+
+    async with study() as (bind, first, reader, registry, app):
+        slot = Slot(kind="research", topic="复查")
+        query = Query(scene="文档复核", question="what changed?")
+        old, sources = bind(first, ranker=Local())
+        pin = await sources.pin("research", "7", 1)
+        await old.write(command("register", slot=slot, refs=(pin,)))
+        wrong = query.model_copy(update={"subject": "无关对象"})
+        assert not (await old.recall(wrong)).hits and not seen
+        active = (await old.recall(query)).hits[0]
+        assert active.projection == seen[0].text and not active.historical
+        both = example_inputs(reader, second=True)
+        await registry.register(both.reviews[-1])
+        await app.update(both, FakeModel(example_proposal))
+        assert not (await old.recall(query)).hits
+        current, sources = bind(both, ranker=Local())
+        assert not (await current.recall(query)).hits and len(seen) == 1
+        retrospective = query.model_copy(update={"historical": True})
+        historical = (await current.recall(retrospective)).hits[0]
+        assert historical.historical and historical.projection == seen[1].text != seen[0].text
+        sources.revoked.add("7")
+        assert not (await current.recall(retrospective)).hits and len(seen) == 2
 
 
 async def test_historical_experience_has_explicit_recovery():
