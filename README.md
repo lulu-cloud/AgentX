@@ -12,7 +12,7 @@ AgentX 是独立的智能体平台，首个应用是股票研究。它要能接�
 
 [Phase 5A](docs/RUNTIME.md) 的进程内执行循环已接入模型、受控工具、共享预算和人机协同。先在仓库根目录执行 `uv sync --locked` 和 `uv run --no-sync python -m agentx.runtime_demo --mode interactive`。依次填写“收尾班”和 `y`，可观察澄清、单次确认、工具调用和引用。换成 `--mode change` 可以看到批准期间资料换版为何会拒绝执行。示例完全离线。
 
-[架构取舍](docs/adr/0012-runtime.md) · [验收状态](docs/STATUS.md) · [可靠性分期](docs/ROADMAP.md#phase-5b)
+[架构取舍](docs/adr/0012-runtime.md) · [双模型实测与独立复审](docs/reviews/round-09.md) · [验收状态](docs/STATUS.md) · [可靠性分期](docs/ROADMAP.md#phase-5b)
 
 ## 第八轮 · 没写主题时，哪条记忆该排在前面
 
