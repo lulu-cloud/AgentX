@@ -138,7 +138,7 @@ def settle(
 def audit_late(state: Checkpoint, call: Invocation, outcome: Outcome) -> bool:
     """Record proof only. Never attach late business content to a finished task."""
     if (
-        not state.active
+        state.task(call.task_id).ended_us
         and call.stage == "unknown"
         and not call.late_digest
         and outcome.result is not None

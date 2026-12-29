@@ -324,6 +324,11 @@ class Checkpoint(_Data):
 
     def close_task(self, t: TaskState, status: Stop, reason: str, now: int):
         self.detach(t)
+        if t.current and (call := self.invocation(t.current)).stage == "unknown":
+            # On closure there is no body left to consume. A proof obtained
+            # before cancellation is as good as one obtained afterwards. The
+            # separate metering liability remains until the usage is known.
+            call.late_digest = call.receipt_digest
         if t.question:
             q = self.interaction(t.question)
             q.status = "expired" if now >= q.expires_us else "cancelled"
@@ -345,7 +350,10 @@ class Checkpoint(_Data):
             return
         if self.frozen:
             self.close("budget_exhausted", "overspend", now)
-        elif any(c.stage == "unknown" and now >= c.review_us for c in self.calls):
+        elif any(
+            c.stage == "unknown" and not c.late_digest and now >= c.review_us
+            for c in self.calls
+        ):
             self.close("manual_review", "unconfirmed_dispatch", now)
         elif now >= self.deadline_us:
             self.close("budget_exhausted", "time", now)
@@ -407,6 +415,14 @@ class Checkpoint(_Data):
                 != (t.current == c.call_id)
                 or (c.stage == "received") != (c.result is not None)
                 or (c.result is not None and fingerprint(c.result) != c.result_digest)
+                or (
+                    c.late_digest
+                    and (
+                        c.stage != "unknown"
+                        or not t.ended_us
+                        or c.late_digest != c.receipt_digest
+                    )
+                )
                 or (not c.sent_us and c.metered_us)
                 or (
                     c.kind == "model"

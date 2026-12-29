@@ -524,3 +524,47 @@ async def test_deadline_after_scheduling_is_a_terminal_budget_stop_not_busy():
     out = await rt.recover(rid)
     assert not a.calls and not out["active"]
     assert out["status"] == "budget_exhausted" and out["reason"] == "time"
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        "full-stop",
+        "stop-full",
+        "proof-stop-meter",
+        "meter-stop-proof",
+        "stop-proof-meter",
+        "stop-meter-proof",
+        "proof-meter-stop",
+        "meter-proof-stop",
+    ],
+)
+async def test_cancel_retains_proof_and_usage_in_any_order_without_reopening(order):
+    a = Script(TimeoutError())
+    db, rid, rt, _ = await run_one(a)
+    [ticket] = a.calls
+    cid = ticket.call_id
+    receipts = {
+        "proof": Receipt(ticket, reply=Reply(encode(READ), "test", None, None)),
+        "meter": Receipt(ticket, usage=(100, 20)),
+        "full": Receipt(ticket, reply=Reply(encode(READ), "test", 100, 20)),
+    }
+    metered = proved = closed = False
+    for step in order.split("-"):
+        if step == "stop":
+            closed = True
+            assert await rt.cancel(rid)
+        else:
+            proved |= step in ("proof", "full")
+            metered |= step in ("meter", "full")
+            a.receipts[cid] = receipts[step]
+            assert await rt.reconcile(rid, cid)
+        out = await rt.get_status(rid)
+        assert out["budget"]["held_tokens"] == (0 if metered else 10000)
+        assert out["budget"]["cost_micros"] == (280 if metered else 0)
+        assert out["unsettled"] == (not (closed and proved and metered))
+        assert out["unsettled"] == (rid in await rt.list_unsettled_runs())
+    a.receipts[cid] = receipts["full"]
+    assert not await rt.reconcile(rid, cid)
+    assert not a.hits and len(a.calls) == 1 and out["status"] == "cancelled"
+    assert await rt.recover(rid) == out
