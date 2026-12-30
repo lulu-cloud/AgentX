@@ -397,18 +397,43 @@ def projection(state, t, work):
     if current and current.draft:
         # Prior claim numbers cannot be interpreted against the new draft.
         active = []
+    return review_fields(
+        work,
+        state.limits["max_stalls"],
+        steps(state, t),
+        inputs=outputs.inputs(state, t)
+        if work.task.receives and policy.level == "step"
+        else (),
+        background=memory_only(state, t, work),
+        current=current,
+        last=last,
+        active=active,
+        past=past,
+    )
+
+
+def review_fields(
+    work,
+    hard_stop,
+    upstream,
+    *,
+    inputs=(),
+    background=(),
+    current=None,
+    last=None,
+    active=(),
+    past=(),
+):
+    """The same required keys also occupy space before any evidence is known."""
+    policy = work.task.review
     return dict(
         level=current.level if current else policy.level,
         objective=policy.objective,
         criteria=list(policy.criteria),
         required_tools=list(policy.required_tools),
         required_support=None if policy.support is None else list(policy.support),
-        steps=steps(state, t),
-        **(
-            {"inputs": outputs.inputs(state, t)}
-            if work.task.receives and policy.level == "step"
-            else {}
-        ),
+        steps=upstream,
+        **({"inputs": inputs} if work.task.receives and policy.level == "step" else {}),
         candidate=last.draft.model_dump() if last and last.draft else None,
         complete=last.complete if last and last.draft else None,
         version=last.version if last else 0,
@@ -424,12 +449,12 @@ def projection(state, t, work):
         ],
         instruction=active[-1].disposition if active else "",
         revisions=sum(x.draft is not None for x in past),
-        memory_only=sorted(memory_only(state, t, work)),
+        memory_only=sorted(background),
         observed_detail=sorted(work.detail_seen),
         prior_reads=work.prior_reads if work.stalls else [],
         stalls=work.stalls,
         stall_reason=work.stall_reason,
-        hard_stop=state.limits["max_stalls"],
+        hard_stop=hard_stop,
     )
 
 

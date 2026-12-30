@@ -688,10 +688,13 @@ async def test_whitespace_rules_behave_identically_in_protocol_and_critic(field)
     assert not attempts[-1]["errors"]
 
 
-async def test_mandatory_fields_exceed_context_before_approval_or_business_dispatch():
-    task = dict(READ_SPEC, acceptance_criteria=["x" * 4000])
+@pytest.mark.parametrize("size,window", [(4000, 9000), (3000, 9000), (4000, 10300)])
+async def test_mandatory_fields_exceed_context_before_approval_or_business_dispatch(
+    size, window
+):
+    task = dict(READ_SPEC, acceptance_criteria=["x" * size])
     models = channels(routes=(dict(SINGLE, task=task), SINGLE))
-    _, rt, rid = await start(models, limits=replace(LIMITS, input_bytes=9000))
+    _, rt, rid = await start(models, limits=replace(LIMITS, input_bytes=window))
     status = await rt.recover(rid)
     assert status["status"] == "waiting_human" and calls(status) == ["router", "router"]
     attempts = (await rt.get_plan(rid))["attempts"]

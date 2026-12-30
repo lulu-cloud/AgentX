@@ -176,6 +176,56 @@ class WorkingMemory:
             return "no_new_material"
         return ""
 
+    def envelope(
+        self, specs, rows, iteration, budget, output_tokens, seconds, review, deciding
+    ):
+        """One pure protocol shape for admission sizing and live construction."""
+        data = {
+            "goal": self.task.goal,
+            "iteration": iteration,
+            "require_refs": self.task.require_refs,
+            "tools": specs,
+            "items": rows,
+            "remaining": {
+                "calls": budget.remaining_calls,
+                "tools": budget.remaining_tools,
+                "iterations_after_this": budget.remaining_iterations,
+                "tokens": budget.remaining_tokens,
+                "output_tokens": output_tokens,
+                "cost_micros": budget.remaining_micros,
+                "seconds": seconds,
+            },
+            "human": self.human,
+            "feedback": self.feedback,
+            "previous": self.completed[: len(self.completed) - len(self.feedback)],
+            "warning": "No new sources. Change approach or stop." if self.stalls >= 2 else "",
+        }
+        name, instructions = "runtime_decide", _INSTRUCTIONS
+        if review is not None:
+            name, instructions = "runtime_candidate", _INSTRUCTIONS + CANDIDATE
+            data["review"] = review
+            if deciding:
+                # A separate request, no executable schemas or executor conversation.
+                name, instructions = "runtime_review", REVIEW
+                data["available_tools"] = specs
+                data["tools"] = []
+            if self.task.review and self.task.review.guided:
+                data["review"] = dict(review, guided=True)
+                instructions += REVIEW_GUIDE if deciding else DRAFT_GUIDE
+        data["selection"] = {
+            "candidate_bytes": 0,
+            "input_bytes": 0,
+            "trimmed": {},
+            "reopened": [
+                r["ref"]
+                for r in rows
+                if r["detail"] and r["ref"] in self.fresh and r["ref"] in self.detail_seen
+            ],
+            "memory": list(self.passive),
+            "initial": [i.ref for i in self.task.initial],
+        }
+        return name, instructions, data
+
     def request(
         self,
         run: Run,
@@ -196,39 +246,18 @@ class WorkingMemory:
         current = self.items()
         rows = [asdict(item) for item in current.values()]
         budget = run.ledger.snapshot()
-        data = {
-            "goal": self.task.goal,
-            "iteration": step.iteration,
-            "require_refs": self.task.require_refs,
-            "tools": specs,
-            "items": rows,
-            "remaining": {
-                "calls": budget.remaining_calls,
-                "tools": budget.remaining_tools,
-                "iterations_after_this": budget.remaining_iterations,
-                "tokens": budget.remaining_tokens,
-                "output_tokens": run.limits.output_tokens,
-                "cost_micros": budget.remaining_micros,
-                "seconds": max(0, int(run.deadline - monotonic())),
-            },
-            "human": self.human,
-            "feedback": self.feedback,
-            "previous": self.completed[: len(self.completed) - len(self.feedback)],
-            "warning": "No new sources. Change approach or stop." if self.stalls >= 2 else "",
-        }
-        name, instructions = "runtime_decide", _INSTRUCTIONS
-        if review is not None:
-            name, instructions = "runtime_candidate", _INSTRUCTIONS + CANDIDATE
-            data["review"] = review
-            if deciding:
-                # A separate request, no executable schemas or executor conversation.
-                name, instructions = "runtime_review", REVIEW
-                data["available_tools"] = specs
-                data["tools"] = []
-                visible = {}
-            if self.task.review and self.task.review.guided:
-                data["review"] = dict(review, guided=True)
-                instructions += REVIEW_GUIDE if deciding else DRAFT_GUIDE
+        name, instructions, data = self.envelope(
+            specs,
+            rows,
+            step.iteration,
+            budget,
+            run.limits.output_tokens,
+            max(0, int(run.deadline - monotonic())),
+            review,
+            deciding,
+        )
+        if review is not None and deciding:
+            visible = {}
         # Include the action schema and the escaping of the actual JSON text on the wire.
         try:
             measure = getattr(provider, "input_size", None)
@@ -266,19 +295,8 @@ class WorkingMemory:
                 selected[field] = selected["input_bytes"] = size
             raise Exhausted("context")
 
-        trimmed = {}
-        selected = data["selection"] = {
-            "candidate_bytes": 0,
-            "input_bytes": 0,
-            "trimmed": trimmed,
-            "reopened": [
-                r["ref"]
-                for r in rows
-                if r["detail"] and r["ref"] in self.fresh and r["ref"] in self.detail_seen
-            ],
-            "memory": list(self.passive),
-            "initial": [i.ref for i in self.task.initial],
-        }
+        selected = data["selection"]
+        trimmed = selected["trimmed"]
         # Counts are part of the model-visible payload. Iterate to a fixed byte length.
         measure_context("candidate_bytes")
 

@@ -3,13 +3,14 @@
 from dataclasses import dataclass, field, replace
 
 from agentx.llm import encode, fingerprint
-from agentx.runtime.context import _INSTRUCTIONS
+from agentx.runtime.budget import Ledger
+from agentx.runtime.context import WorkingMemory
 from agentx.runtime.contracts import Limits, Recall, Task, Tool, Verify, action_schema
 from agentx.runtime.critic import Check, ReviewPolicy
 from agentx.runtime.planning.context import PlanningContext, protocol
 from agentx.runtime.planning.contracts import PlanDraft
 from agentx.runtime.planning.validation import InvalidPlan
-from agentx.runtime.review_prompt import CANDIDATE, DRAFT_GUIDE, REVIEW, REVIEW_GUIDE
+from agentx.runtime.review import review_fields
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -159,28 +160,45 @@ def check_capacity(tasks: tuple[Task, ...], tools: dict[str, Tool], limits: Limi
     Do not give a provider the proposed graph (even for sizing) before approval.
     """
     schema = action_schema()
+    # Use the actual shape, one-digit remaining counters, and no provider.
+    # An execution with more digits, replies or evidence can still grow.
+    budget = replace(
+        Ledger(limits).snapshot(),
+        remaining_calls=1,
+        remaining_tools=0,
+        remaining_iterations=0,
+        remaining_tokens=0,
+        remaining_micros=0,
+    )
     for i, task in enumerate(tasks):
-        policy = task.review
-        catalog = [tools[k].describe() for k in task.tools]
-        review = dict(
-            level=policy.level,
-            objective=policy.objective,
-            criteria=policy.criteria,
-            required_tools=policy.required_tools,
-            guided=True,
-            steps=[
-                dict(key=t.key, criteria=t.review.criteria) for t in tasks if t.key != task.key
+        work = WorkingMemory(task)
+        upstream = []
+        if task.review.level == "global":
+            upstream = [
+                dict(key=t.key, criteria=t.review.criteria, status="completed")
+                for t in tasks
+                if t.key != task.key
             ]
-            if policy.level == "global"
-            else [],
-        )
+        review = review_fields(work, limits.max_stalls, upstream)
+        catalog = [tools[k].describe() for k in task.tools]
         for deciding in (False, True):
-            data = dict(goal=task.goal, require_refs=True, tools=catalog, review=review)
-            instructions = _INSTRUCTIONS + CANDIDATE + DRAFT_GUIDE
-            if deciding:
-                data.update(tools=[], available_tools=catalog)
-                instructions = REVIEW + REVIEW_GUIDE
-            if len(encode([instructions, encode(data), schema]).encode()) > limits.input_bytes:
-                raise InvalidPlan(
-                    "context", f"tasks.{i}", "任务必需上下文超限，请精简目标或验收条件。"
-                )
+            _, instructions, data = work.envelope(
+                catalog,
+                [],
+                1,
+                budget,
+                limits.output_tokens,
+                0,
+                review,
+                deciding,
+            )
+            # The two length counters are part of the serialized request.
+            for _ in range(8):
+                size = len(encode([instructions, encode(data), schema]).encode())
+                if size > limits.input_bytes:
+                    raise InvalidPlan(
+                        "context", f"tasks.{i}", "任务必需上下文超限，请精简目标或验收条件。"
+                    )
+                if data["selection"]["input_bytes"] == size:
+                    break
+                data["selection"].update(input_bytes=size, candidate_bytes=size)
