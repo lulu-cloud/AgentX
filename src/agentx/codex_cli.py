@@ -263,6 +263,14 @@ def _parse(out: bytes, diagnostic: dict) -> Reply:
         ):
             diagnostic["failure"] = "contradictory_event"
             raise ModelError("response")
+        # Do not let commentary or nested item metadata hide contradictory
+        # identities. Only a thread/turn can positively identify the model.
+        item = event.get("item")
+        if (event.get("model") is not None and event["model"] != model) or (
+            isinstance(item, dict) and item.get("model") is not None and item["model"] != model
+        ):
+            diagnostic.update(failure="ambiguous_model", reported_model=None)
+            raise ModelError("response")
         if kind == "thread.started" and state == "initial":
             state = "thread"
         elif kind == "turn.started" and state == "thread":
@@ -297,9 +305,6 @@ def _parse(out: bytes, diagnostic: dict) -> Reply:
             state = "done"
         else:
             diagnostic["failure"] = "unexpected_event"
-            raise ModelError("response")
-        if event.get("model") is not None and event["model"] != model:
-            diagnostic["failure"] = "ambiguous_model"
             raise ModelError("response")
     if state != "done" or answer is None:
         diagnostic["failure"] = "incomplete_turn"

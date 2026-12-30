@@ -350,3 +350,19 @@ async def test_guided_revision_applies_to_both_roles_and_keeps_the_paid_cap():
     assert critic.provider.inputs[0]["review"]["guided"] is True
     assert len(critic.provider.calls) == len(writer.provider.calls) == 1
     assert status["budget"]["known_cost_micros"] == 280
+
+
+@pytest.mark.parametrize("field", ["access", "model"])
+async def test_context_measurement_rechecks_identity_at_every_projection(field):
+    writer = channel("writer", DRAFT)
+    touched = []
+
+    def size(request):
+        touched.append(request.name)
+        setattr(writer.provider, field, "changed")
+        return 200
+
+    writer.provider.input_size = size
+    await run(pair(writer, channel("critic", OK)))
+    assert touched == ["runtime_candidate"]
+    assert not writer.provider.calls

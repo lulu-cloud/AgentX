@@ -150,8 +150,18 @@ class Dispatcher:
                 if not valid():
                     raise PermissionError("stale grant")
                 role = review.level if review else "executor"
-                share = partial(provider.check, role)
-                provider = provider.select(role).provider
+                routes = provider
+
+                def share(req):
+                    # Even sizing can expose the full snapshot. Re-check the
+                    # original host generation on every pass and after policy.
+                    if not valid():
+                        raise PermissionError("stale grant")
+                    routes.check(role, req)
+                    if not valid():
+                        raise PermissionError("stale grant")
+
+                provider = routes.select(role).provider
             with run.obs.span("runtime.context"):
                 request, _, visible = work.request(
                     run,
@@ -163,7 +173,18 @@ class Dispatcher:
                     check_share=share,
                 )
             await self._send(
-                edit, state, t, run, work, request, visible, None, checked, provider, role
+                edit,
+                state,
+                t,
+                run,
+                work,
+                request,
+                visible,
+                None,
+                checked,
+                provider,
+                role,
+                share,
             )
 
     @staticmethod
@@ -194,6 +215,7 @@ class Dispatcher:
         checked: set[int],
         provider: Provider | None = None,
         role: Role | None = None,
+        share=None,
     ):
         rid, tid, epoch = state.run_id, t.task_id, state.epoch
         key = tool.key if tool else fingerprint(asdict(request))
@@ -201,7 +223,7 @@ class Dispatcher:
         if role:
             # Bind the ordinary receipt ticket to this exact role map and grant.
             key = fingerprint([state.binding, role, key])
-            self.host.provider.check(role, request)
+            share(request)
 
         def reserve(s: Checkpoint, n: int):
             step = s.task(tid)
@@ -249,7 +271,7 @@ class Dispatcher:
         await self._verify(run, work)
         ready = self._current(state, t, tool)
         if role:
-            self.host.provider.check(role, request)
+            share(request)
         run.check()
 
         def intent(s: Checkpoint, n: int):
@@ -297,7 +319,7 @@ class Dispatcher:
         window = await edit(rid, confirm, epoch)
         ready = self._current(state, t, ready)
         if role:
-            self.host.provider.check(role, request)
+            share(request)
             if fingerprint([state.binding, role, fingerprint(asdict(request))]) != key:
                 raise PermissionError("changed request")
         run.check()

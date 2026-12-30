@@ -179,7 +179,7 @@ def test_explicit_private_activation_and_process_slots(tmp_path):
         trial.verify()
 
 
-def stub(monkeypatch, answer, model=None, item_type="agent_message"):
+def stub(monkeypatch, answer, model=None, item_type="agent_message", extra=None):
     async def invoke(argv, cwd, payload, diagnostic):
         assert not list(cwd.iterdir()) and argv[-1] == "-"
         assert argv[argv.index("--model") + 1] == MODEL
@@ -216,6 +216,8 @@ def stub(monkeypatch, answer, model=None, item_type="agent_message"):
             {"type": "item.completed", "item": {"type": item_type, "text": encode(answer)}},
             {"type": "turn.completed", "usage": {"input_tokens": 20, "output_tokens": 7}},
         ]
+        if extra:
+            events.insert(2, extra)
         if model is not None:
             events[1]["model"] = model
         return "\n".join(map(encode, events)).encode(), b""
@@ -267,3 +269,71 @@ async def test_rejected_but_metered_and_closed(tmp_path, monkeypatch, raw, model
     with pytest.raises(ModelError):
         await client.generate(turn())
     assert client.slots == [1]
+
+
+def test_subscription_cannot_silently_use_single_meter(tmp_path):
+    from agentx.runtime import ReliableRuntime, Route, Runtime
+
+    trial = CodexTrial(tmp_path.resolve(), MODEL, 1)
+    trial.enable()
+    client = StructuredCodex(EXE, trial, run=1)
+    with pytest.raises(ValueError, match="subscription route"):
+        Runtime(client, ())
+    with pytest.raises(ValueError, match="subscription route"):
+        ReliableRuntime(
+            client,
+            (),
+            store=None,
+            scope="test",
+            operator="test",
+            revision="local",
+            authorize=lambda: "scope",
+        )
+    with pytest.raises(ValueError, match="subscription route"):
+        Route(client).destination()
+    assert Route(client, subscription=True).destination().subscription
+    assert client.slots == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reported", [MODEL, None])
+@pytest.mark.parametrize("nested", [True, False])
+async def test_contradictory_commentary_is_not_missing_metadata(
+    tmp_path, monkeypatch, reported, nested
+):
+    event = dict(type="item.completed", item=dict(type="agent_message", phase="commentary"))
+    (event["item"] if nested else event)["model"] = "gpt-other"
+    stub(monkeypatch, PASS, reported, extra=event)
+    trial = CodexTrial(tmp_path.resolve(), MODEL, 1)
+    trial.enable()
+    reply = await StructuredCodex(EXE, trial, run=1).generate(turn())
+    assert reply.status == "response" and reply.text == "" and reply.output_tokens == 7
+    status = decode((trial.directory / "001/status.json").read_text())
+    assert status["failure"] == "ambiguous_model" and status["reported_model"] is None
+
+
+def test_abandoned_lane_is_occupied_after_host_exit(tmp_path):
+    trial = CodexTrial(tmp_path.resolve(), MODEL, 2)
+    trial.enable()
+    lane = trial.directory.parent / "process-0.active"
+    lane.touch()
+    with trial.permit():
+        with pytest.raises(ModelError, match="budget"), replace(trial).permit():
+            pytest.fail()
+    assert lane.exists() and not lane.with_name("process-1.active").exists()
+
+
+def test_protocol_defaults_are_not_silently_filled_in():
+    partial = {k: v for k, v in CLAIM.items() if k != "reads"}
+    with pytest.raises(ValueError, match="structured field"):
+        translate(turn(False), encode(dict(DRAFT, claims=[partial])))
+    issue = dict(
+        code="MISSING",
+        criterion=2,
+        claim=0,
+        refs=["doc"],
+        reason="Missing address",
+        suggestion="Name the store",
+    )
+    with pytest.raises(ValueError, match="structured field"):
+        translate(turn(), encode(dict(PASS, verdict="NEED_REVISION", issues=[issue])))

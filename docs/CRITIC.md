@@ -71,4 +71,4 @@ routes = RoleProviders(
 
 [受限传输](../src/agentx/structured_codex.py)在一次性目录执行单次结构化分析。审查只填 Verdict，执行器可填带 Claim 的交稿、信息不足、澄清或工具提议。引用从每条主张推导，实际工具继续由宿主执行。guided 只收窄当前投影中的编号和引用。CLI 要求显式提供缺省字段，与原生函数协议存在传输差异。缺失模型名只能由已明确配置的订阅通道接受，回报不符不能使用。输出 Token 只能在回执到达时检查，无法承诺服务端硬截断。
 
-订阅启动要先单独启用同一个 CodexTrial。失败仍占号，禁止按任务重建目录。旧 RuntimeCodex 的默认限制不变。调用记录按 role 对账，计价部分见 known_cost_micros。含未计价票时总价未知。详见 [ADR 0016](adr/0016-role-providers.md)。用 `uv run --locked --offline pytest -q tests/test_routing.py tests/test_structured_codex.py` 验证，无需任何真实账户。
+新客户端在 Runtime 中必须通过明确标为订阅的角色接入。订阅启动要先单独启用同一个 CodexTrial。两条并发通路各有持久占用记录，宿主异常退出后保留。未确认对应进程已经结束前不能清除占用。失败仍占号，禁止按任务重建目录。旧 RuntimeCodex 的默认限制不变。调用记录按 role 对账，计价部分见 known_cost_micros。含未计价票时总价未知。详见 [ADR 0016](adr/0016-role-providers.md)。用 `uv run --locked --offline pytest -q tests/test_routing.py tests/test_structured_codex.py` 验证，无需任何真实账户。

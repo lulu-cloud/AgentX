@@ -85,7 +85,17 @@ class CodexTrial:
                 except BlockingIOError:
                     continue
                 self.verify()
-                yield
+                # A detached CLI may outlive a killed host and its flock.
+                # Retain the lane until normal cleanup or operator reconciliation.
+                active = path.with_suffix(".active")
+                try:
+                    preserve(active, {"host": os.getpid()})
+                except FileExistsError:
+                    continue
+                try:
+                    yield
+                finally:
+                    active.unlink()
                 return
             finally:
                 os.close(fd)
@@ -161,7 +171,10 @@ def wire_request(request: Request) -> Request:
 def translate(request: Request, text: str):
     value = decode(text)
     if request.name == "runtime_review":
-        return decision_action(Verdict.model_validate(value))
+        verdict = Verdict.model_validate(value)
+        if any("anchor" not in row.model_fields_set for row in verdict.issues):
+            raise ValueError("missing structured field")
+        return decision_action(verdict)
     if request.name != "runtime_candidate" or set(value) != {
         "action",
         "calls",
@@ -174,6 +187,8 @@ def translate(request: Request, text: str):
     claims = value.pop("claims")
     if value["action"] in ("finish", "insufficient"):
         draft = Draft(claims=claims)
+        if any("reads" not in row.model_fields_set for row in draft.claims):
+            raise ValueError("missing structured field")
         action = candidate_action(draft, complete=value["action"] == "finish")
         if any(value[k] != action[k] for k in value):
             raise ValueError("mixed action")
@@ -188,6 +203,7 @@ class StructuredCodex(CodexCLI):
     """One typed candidate or verdict per restricted exec. A CLI answer is never a tool."""
 
     name = "structured-codex-v1"
+    requires_subscription_route = True
     extra_disabled = (
         "goals",
         "chronicle",

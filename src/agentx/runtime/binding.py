@@ -15,7 +15,7 @@ from agentx.runtime.critic import ReviewPolicy
 from agentx.runtime.lifecycle import Run
 from agentx.runtime.review import join, validate_plan, validate_result
 from agentx.runtime.review_prompt import CANDIDATE, DRAFT_GUIDE, REVIEW, REVIEW_GUIDE
-from agentx.runtime.routing import RoleProviders
+from agentx.runtime.routing import RoleProviders, check_billing
 from agentx.runtime.settlement import items_of
 from agentx.runtime.work_state import definition, load_work
 
@@ -66,6 +66,7 @@ class Binding:
         for value in (scope, operator, revision):
             _text(value)
         if not isinstance(provider, RoleProviders):
+            check_billing(provider)
             _text(provider.name)
             _text(provider.model)
         if type(tools) is not tuple or any(type(t) is not Tool for t in tools):

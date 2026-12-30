@@ -13,6 +13,11 @@ Role = Literal["executor", "step", "global", "stalled"]
 type Sharing = Callable[[Role, str, str, Request], bool]
 
 
+def check_billing(provider: Provider, *, subscription: bool = False) -> None:
+    if getattr(provider, "requires_subscription_route", False) and not subscription:
+        raise ValueError("explicit subscription route required")
+
+
 class Destination(BaseModel):
     """Only the nonsecret routing contract is persisted, never a provider handle."""
 
@@ -32,6 +37,7 @@ class Route:
     allow_unreported: bool = False
 
     def destination(self) -> Destination:
+        check_billing(self.provider, subscription=self.subscription)
         _text(self.provider.name)
         _text(self.provider.model)
         if not callable(self.provider.generate) or (
