@@ -39,3 +39,60 @@ async def test_multi_user_controls_concurrent_cancellation_and_history():
     assert [row["question"] for row in ctx["prior_questions"]] == [
         h["question"] for h in h["history"][:2]
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("control", ["cancel", "drive"])
+async def test_waiting_for_runtime_lock_cannot_outlive_authorization(control):
+    import asyncio
+
+    from sqlalchemy import event, text
+    from test_sessions import ASK, Script, host
+
+    from agentx.session_sql import SQLSessionStore
+
+    app = DatabaseSettings(
+        host="127.0.0.1",
+        port=int(os.environ["AGENTX_TEST_PORT"]),
+        database="agentx",
+        username="ax_app",
+        password=os.environ["AGENTX_TEST_APP_KEY"],
+    )
+    async with open_database(app, pool_size=2) as sql, asyncio.timeout(12):
+        db, script = SQLSessionStore(sql), Script(ASK)
+        api = host(db, script, user=control)
+        sid = (await api.create()).id
+        rid = (await api.submit(sid, "request", key="1", sequence=1)).id
+        await api.drive(sid)
+        gate = asyncio.Event()
+        engine = sql.kw["bind"].sync_engine
+
+        def capture(conn, cursor, statement, *_):
+            if "FOR UPDATE" in statement and "runtime_runs" in statement:
+                gate.set()
+
+        stmt = text("SELECT payload FROM runtime_runs WHERE run_id=:r FOR UPDATE")
+        async with sql.begin() as lock:
+            before = await lock.scalar(stmt, {"r": rid})
+            assert json.loads(before)["status"] == "waiting_human"
+            event.listen(engine, "before_cursor_execute", capture)
+            try:
+                task = asyncio.create_task(
+                    api.cancel(sid, rid) if control == "cancel" else api.drive(sid)
+                )
+                await gate.wait()
+                assert not task.done()
+                script.access = "different"
+            finally:
+                event.remove(engine, "before_cursor_execute", capture)
+        with pytest.raises(PermissionError):
+            await task
+        async with sql.begin() as check:
+            assert await check.scalar(stmt, {"r": rid}) == before
+        assert not await api.list_sessions()
+        script.access = "v1"
+        assert await api.cancel(sid, rid)
+        await api.close(sid)
+        assert await api.list_sessions() == (sid,)
+        assert not await api.list_active()
+        assert engine.pool.checkedout() == 0

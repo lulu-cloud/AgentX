@@ -1,7 +1,7 @@
 """A bounded ordered conversation. Runtime remains the only owner of execution state."""
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
@@ -74,6 +74,14 @@ class Context:
     constraints: str = field(repr=False)
     previous: tuple[tuple[str, str], ...] = field(repr=False)
 
+    def bind(self, task: Task) -> Task:
+        # Only the current question goes to passive retrieval. History and the
+        # instruction stay available to the model without filling Memory.Query.
+        async def recall(_goal):
+            return await task.recall(self.message[:2048])
+
+        return replace(task, goal=self.goal(task.goal), recall=recall if task.recall else None)
+
     def goal(self, instruction: str) -> str:
         # Past questions are user context only. No synthetic Item that can be cited.
         fields = {
@@ -140,7 +148,7 @@ class Store(Protocol):
     async def read(self, scope: str, sid: int) -> tuple[dict, int]: ...
     async def change(self, scope: str, sid: int, edit: Edit): ...
     async def discover(
-        self, scope: str, *, after: int = 0, limit: int = 100
+        self, scope: str, *, after: int = 0, limit: int = 100, active_only: bool = True
     ) -> tuple[int, ...]: ...
     def for_start(self, scope: str, sid: int, edit: Edit) -> RunStore: ...
 

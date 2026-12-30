@@ -145,16 +145,16 @@ class SQLSessionStore(_Transactions):
         return _Start(self._sessions, scope, sid, edit)
 
     async def discover(
-        self, scope: str, *, after: int = 0, limit: int = 100
+        self, scope: str, *, after: int = 0, limit: int = 100, active_only: bool = True
     ) -> tuple[int, ...]:
         _check_key(scope, after, cursor=True)
-        if type(limit) is not int or not 1 <= limit <= 1000:
+        if type(active_only) is not bool or type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("invalid session page")
         query = (
             sa.select(sessions.c.session_id)
             .where(
                 sessions.c.scope == scope,
-                sessions.c.active == sa.true(),
+                sessions.c.active == sa.true() if active_only else sa.true(),
                 sessions.c.session_id > after,
             )
             .order_by(sessions.c.session_id)

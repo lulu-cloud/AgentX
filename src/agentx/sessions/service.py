@@ -151,13 +151,19 @@ class Sessions:
 
     async def list_active(self, *, after=0, limit=100) -> tuple[int, ...]:
         """A scoped restart scan. Do not expose IDs from a superseded grant."""
+        return await self.list_sessions(after=after, limit=limit, active_only=True)
+
+    async def list_sessions(self, *, after=0, limit=100, active_only=False) -> tuple[int, ...]:
+        """Include closed conversations to rediscover terminal unsettled calls."""
         grant = self._grant()
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("invalid page size")
         visible = []
         while True:
             remaining = limit - len(visible)
-            page = await self._store.discover(self._scope, after=after, limit=remaining)
+            page = await self._store.discover(
+                self._scope, after=after, limit=remaining, active_only=active_only
+            )
             for sid in page:
                 raw, _ = await self._store.read(self._scope, sid)
                 if State.load(raw, self._scope, sid).grant == grant:
@@ -208,7 +214,7 @@ class Sessions:
         plan = self._plan(ctx)
         if type(plan) is not Plan or type(plan.tasks) is not tuple:
             raise ValueError("invalid turn plan")
-        tasks = tuple(replace(t, goal=ctx.goal(t.goal)) for t in plan.tasks)
+        tasks = tuple(ctx.bind(t) for t in plan.tasks)
 
         def launch(current, now):
             head = current.head

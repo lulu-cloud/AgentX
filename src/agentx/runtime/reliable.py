@@ -116,7 +116,9 @@ class ReliableRuntime:
         )
         self._scope, self._store = self._host.scope, store
         self._lease, self._review = micros(lease_s), micros(reconcile_s)
-        self._dispatch = Dispatcher(self._host, self._edit, self._resources, lookup)
+        self._dispatch = Dispatcher(
+            self._host, self._edit, self._resources, lookup, self._owned
+        )
 
     async def submit(
         self, tasks: tuple[Task, ...], *, limits: Limits = _DEFAULTS, run_id: int | None = None
@@ -206,17 +208,23 @@ class ReliableRuntime:
             raise _Stopped
         return result
 
-    async def get_status(self, run_id: int):
-        self._host.authorized()
+    async def _control_read(self, run_id: int):
+        valid = self._host.fence(())
         state, now = await self._read(run_id)
+        if not valid():
+            raise PermissionError("stale grant")
+        return state, now
+
+    async def get_status(self, run_id: int):
+        state, now = await self._control_read(run_id)
         return state.view(now)
 
     async def get_result(self, run_id: int):
-        self._host.authorized()
-        state, now = await self._read(run_id)
+        state, now = await self._control_read(run_id)
         if state.active:
             return None
         await self._host.verify_all(state)
+        self._host.restore(state)
         return tuple(
             dict(
                 task_id=t.task_id,
@@ -229,16 +237,23 @@ class ReliableRuntime:
             for t in state.tasks
         )
 
+    async def _discover(self, after, limit, unsettled):
+        valid = self._host.fence(())
+        page = await self._store.discover(
+            self._scope, after=after, limit=limit, unsettled=unsettled
+        )
+        if not valid():
+            raise PermissionError("stale grant")
+        return page
+
     async def list_recoverable_runs(self, *, after=0, limit=100):
-        self._host.authorized()
-        return await self._store.discover(self._scope, after=after, limit=limit)
+        return await self._discover(after, limit, False)
 
     async def list_unsettled_runs(self, *, after=0, limit=100):
-        self._host.authorized()
-        return await self._store.discover(self._scope, after=after, limit=limit, unsettled=True)
+        return await self._discover(after, limit, True)
 
     async def cancel(self, run_id: int) -> bool:
-        self._host.authorized()
+        valid = self._host.fence(())
 
         def cancel(state, now):
             if not state.active:
@@ -247,7 +262,7 @@ class ReliableRuntime:
             return True
 
         self._resources.bind()
-        cancelled = await self._edit(run_id, cancel)
+        cancelled = await self._edit(run_id, cancel, valid=valid)
         # A repeated control request also confirms a terminal state, even when
         # the acknowledgement of the original cancellation was lost.
         self._resources._cancel((self._scope, run_id))
@@ -255,8 +270,8 @@ class ReliableRuntime:
 
     async def reconcile(self, run_id: int, call_id: int) -> bool:
         """Only approved lookup adapters can meter. This endpoint never resumes work."""
-        self._host.authorized()
-        state, _ = await self._read(run_id)
+        valid = self._host.fence(())
+        state, _ = await self._control_read(run_id)
         if type(call_id) is not int or not any(c.call_id == call_id for c in state.calls):
             raise ValueError("unknown call")
         call = state.invocation(call_id)
@@ -264,15 +279,18 @@ class ReliableRuntime:
             raise PermissionError("different receipt adapter")
         if not call.owed or (state.active and call.metered_us and call.receipt_digest):
             return False
-        return await self._dispatch.meter(state, call)
+        changed = await self._dispatch.meter(state, call)
+        # Trusted metering survives revocation in flight. Do not disclose its result.
+        if not valid():
+            raise PermissionError("stale grant")
+        return changed
 
     async def pending(self, run_id: int):
-        self._host.authorized()
-        state, now = await self._read(run_id)
+        state, now = await self._control_read(run_id)
         if not state.active or now >= state.deadline_us:
             return ()
         await self._host.verify_all(state)
-        current, now = await self._read(run_id)
+        current, now = await self._control_read(run_id)
         if not current.active or now >= current.deadline_us:
             return ()
         self._host.restore(current)
@@ -306,7 +324,7 @@ class ReliableRuntime:
         self._host.authorized()
         if type(request_id) is not int:
             raise ValueError("not pending")
-        state, now = await self._read(run_id)
+        state, now = await self._control_read(run_id)
         q = state.interaction(request_id)
         if q.status != "pending" or now >= q.expires_us:
             raise ValueError("not pending")
@@ -378,6 +396,11 @@ class ReliableRuntime:
                 except Busy:
                     group.stop(Busy)
                     return
+                except BaseException:
+                    # A lost renewal cannot leave a stale owner waiting on an
+                    # unrelated provider. The driver joins this task in finally.
+                    group.stop()
+                    raise
 
     async def recover(self, run_id: int, *, queue_timeout_s: float | None = None):
         """Schedule until parked or terminal. A shorter initial wait may return Busy.
@@ -387,13 +410,13 @@ class ReliableRuntime:
         """
         if queue_timeout_s is not None:
             _number(queue_timeout_s, 0, seconds=True)
-        self._host.authorized()
+        valid = self._host.fence(())
         with self._resources._register((self._scope, run_id)) as group:
-            return await self._admit(run_id, queue_timeout_s, group)
+            return await self._admit(run_id, queue_timeout_s, group, valid)
 
-    async def _admit(self, run_id, queue_timeout_s, group):
+    async def _admit(self, run_id, queue_timeout_s, group, valid):
         if not self._resources._available(self._resource_user):
-            state, now = await self._read(run_id)
+            state, now = await self._control_read(run_id)
             if not state.active:
                 return await self.get_status(run_id)
             if now < state.lease_until_us:
@@ -406,7 +429,7 @@ class ReliableRuntime:
                 "runs", user=self._resource_user, group=group, timeout=queue_timeout_s
             ):
                 self._host.authorized()
-                epoch = await self._edit(run_id, self._claim)
+                epoch = await self._edit(run_id, self._claim, valid=valid)
                 if epoch is not None:
                     with self._host.obs.span("runtime.run", run_id=run_id):
                         done = asyncio.Event()
@@ -421,10 +444,10 @@ class ReliableRuntime:
         except QueueCancelled:
             pass  # A control request or heartbeat observed a terminal state.
         except QueueExpired:
-            await self._queue_timeout(run_id, epoch)
+            await self._queue_timeout(run_id, epoch, valid)
         return await self.get_status(run_id)
 
-    async def _queue_timeout(self, rid, epoch):
+    async def _queue_timeout(self, rid, epoch, valid):
         self._host.authorized()
 
         def check(s, n):
@@ -438,7 +461,7 @@ class ReliableRuntime:
                 s.lease_until_us = 0
             return s.active
 
-        if await self._edit(rid, check):
+        if await self._edit(rid, check, valid=valid):
             raise Busy("resource queue timeout")
 
     async def _owned(self, rid, epoch):
@@ -478,9 +501,7 @@ class ReliableRuntime:
                 continue
             results = await asyncio.gather(
                 *(
-                    self._advance(
-                        rid, t.task_id, epoch, tasks[t.task_id], checked, deadline, group
-                    )
+                    self._advance(state, t, tasks[t.task_id], checked, deadline, group)
                     for t in ready
                 ),
                 return_exceptions=True,
@@ -489,7 +510,34 @@ class ReliableRuntime:
                 if isinstance(result, BaseException):
                     raise result
 
-    async def _advance(self, rid, tid, epoch, task, checked, deadline, group):
+    async def _advance(self, snapshot, step, task, checked, deadline, group):
+        rid, tid, epoch = snapshot.run_id, step.task_id, snapshot.epoch
+        if step.question:
+            expiry = snapshot.interaction(step.question).expires_us
+            deadline -= (snapshot.deadline_us - expiry) / 1_000_000
+        try:
+            await self._run_step(rid, tid, epoch, task, checked, deadline, group)
+        except QueueExpired:
+            if not step.question:
+                raise
+
+            # Monotonic timers only wake the waiter. Recheck the actual question
+            # and DB time under the owner's lock. Do not close sibling tasks.
+            def expire(s, n):
+                current = s.task(tid)
+                if (
+                    current.question != step.question
+                    or n < s.interaction(step.question).expires_us
+                ):
+                    return False
+                s.close_task(current, "budget_exhausted", "human_timeout", n)
+                s.mark("task.budget_exhausted")
+                return True
+
+            if not await self._edit(rid, expire, epoch):
+                raise
+
+    async def _run_step(self, rid, tid, epoch, task, checked, deadline, group):
         async with self._resources._permit(
             "tasks", group=group, timeout=deadline - monotonic()
         ):

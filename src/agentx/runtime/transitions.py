@@ -44,7 +44,9 @@ def _ask(state: Checkpoint, task: TaskState, now: int, **values):
 
 
 def _ack(q: Interaction, now: int):
-    if q.status != "answered" or not q.responded_us or now >= q.expires_us:
+    if now >= q.expires_us:
+        raise Exhausted("human_timeout")
+    if q.status != "answered" or not q.responded_us:
         raise PermissionError("not approved")
     q.status = "consumed"
     q.consumed_us = now

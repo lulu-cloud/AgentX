@@ -119,12 +119,15 @@ class Preferences:
     memory: Memory
     scene: str
     topics: tuple[str, ...]
+    subject: str | None
 
     async def recall(self, _goal: str) -> tuple[Item, ...]:
         if not self.topics:
             return ()
         result = await self.memory.recall(
-            Query(scene=self.scene, topics=self.topics, kinds=("identity",)),
+            Query(
+                scene=self.scene, subject=self.subject, topics=self.topics, kinds=("identity",)
+            ),
             share=True,
         )
         items = []
@@ -136,10 +139,11 @@ class Preferences:
                 or not hit.content
             ):
                 raise PermissionError("current preference required")
+            label = "模拟确认" if hit.simulation else "用户已确认"
             items.append(
                 Item(
                     "preference." + hit.slot.digest[:20] + f".v{hit.version}",
-                    f"用户已确认偏好，仅作参考，不能证明事实。{hit.slot.topic}。{hit.content.text}",
+                    f"{label}偏好，仅作参考，不能证明事实。{hit.slot.topic}。{hit.content.text}",
                     version=fingerprint(hit.model_dump(mode="json", exclude={"why"})),
                 )
             )

@@ -330,3 +330,88 @@ async def test_confirmed_terminal_state_releases_queue_after_lost_cancel_acknowl
         await until(job.done)
     assert (await job)["status"] == "cancelled" and not script.calls
     idle(r)
+
+
+async def test_heartbeat_failure_interrupts_own_waiters_and_propagates_original_error():
+    class Once(Local):
+        async def change(self, scope, rid, edit):
+            if edit.__name__ == "renew":
+                raise StoreError("lost renewal")
+            return await super().change(scope, rid, edit)
+
+    db, script, r = Once(), Script(PLAIN), Resources(max_runs=1, max_models=1)
+    host = script.host(db, resources=r, lease_s=0.15)
+    rid = await host.submit((SIMPLE,))
+    async with r._permit("models"):
+        job = asyncio.create_task(host.recover(rid))
+        finished, _ = await asyncio.wait([job], timeout=1)
+        if job not in finished:
+            job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+            pytest.fail("renewal failure did not wake the queue")
+        with pytest.raises(StoreError, match="lost renewal"):
+            await job
+        assert not r.snapshot()["models"]["waiting"]
+        assert not script.calls and not r.snapshot()["runs"]["active"]
+    db.now = db.row()["lease_until_us"] + 1
+    assert (await host.recover(rid))["status"] == "completed"
+    idle(r)
+
+
+@pytest.mark.parametrize("kind", ["tasks", "tools"])
+async def test_approval_deadline_wakes_waiter_before_an_unrelated_run_releases(kind):
+    db, script, r = Local(), Script(READ, FINISH), Resources(max_tools=1, max_tasks=1)
+    tool = script.tool(policy=Policy.REQUIRE_APPROVAL)
+    host = script.host(db, resources=r, tool=tool)
+    rid = await host.submit((BASE,), limits=replace(LIMITS, human_timeout_s=0.10))
+    await host.recover(rid)
+    [q] = await host.pending(rid)
+    await host.respond(rid, q["request_id"], approved=True)
+    async with r._permit(kind), asyncio.timeout(1):
+        job = asyncio.create_task(host.recover(rid))
+        await until(lambda: r.snapshot()[kind]["waiting"] == 1)
+        db.now = q["expires_us"]
+        # No other task is going to release the blocked gate during this check.
+        result = await job
+        assert result["reason"] == "human_timeout" and not script.hits
+        assert not r.snapshot()["runs"]["active"]
+    idle(r)
+
+
+async def test_model_waiter_sees_settled_sibling_budget():
+    release = asyncio.Event()
+
+    async def delayed(_):
+        await release.wait()
+        return Reply(encode(PLAIN), "test", 100, 20)
+
+    db, script, r = Local(), Script(delayed, PLAIN), Resources(max_models=1)
+    api = script.host(db, resources=r)
+    limits = replace(LIMITS, tokens=10120, max_cost_micros=22280, max_calls=2, max_iterations=2)
+    rid = await api.submit((SIMPLE, replace(SIMPLE, key="second")), limits=limits)
+    job = asyncio.create_task(api.recover(rid))
+    await until(lambda: r.snapshot()["models"]["waiting"] == 1)
+    release.set()
+    assert (await job)["status"] == "completed"
+    remaining = script.inputs[1]["remaining"]
+    assert (remaining["tokens"], remaining["cost_micros"]) == (10000, 22000)
+
+
+@pytest.mark.parametrize("deny", [True, False])
+async def test_answer_expires_while_waiting_for_commit(deny):
+    class CrossDeadline(Local):
+        async def change(self, scope, rid, edit):
+            if edit.__name__ == "answer":
+                self.now = self.row()["humans"][0]["expires_us"]
+            return await super().change(scope, rid, edit)
+
+    db, script = CrossDeadline(), Script(READ if deny else ASK, FINISH)
+    api = script.host(db, tool=script.tool(policy=Policy.REQUIRE_APPROVAL))
+    rid = await api.submit((BASE,), limits=replace(LIMITS, human_timeout_s=1))
+    await api.recover(rid)
+    [q] = await api.pending(rid)
+    response = dict(approved=False) if deny else dict(answer="ok")
+    await api.respond(rid, q["request_id"], **response)
+    info = await api.recover(rid)
+    assert info["reason"] == "human_timeout" and info["humans"][0]["status"] == "expired"
+    assert not script.hits and len(script.calls) == 1

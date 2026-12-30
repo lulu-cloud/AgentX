@@ -92,10 +92,13 @@ async def remember(db, obs, principal, marker):
 
 
 def client(db, obs, principal, memory, model, manager):
-    preferences = Preferences(memory, "training", ("style", "desk"))
     tool = Tool("detail", "核对明细", Empty, model.detail, policy=Policy.REQUIRE_APPROVAL)
 
-    def plan(_):
+    def plan(ctx):
+        preferences = Preferences(
+            memory, "training", ("style", "desk"), subject=ctx.subject or None
+        )
+
         async def verify(items):
             prefs = tuple(i for i in items if i.ref.startswith("preference."))
             return all(

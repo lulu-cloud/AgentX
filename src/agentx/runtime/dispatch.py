@@ -35,9 +35,10 @@ from agentx.runtime.work_state import dump_work
 
 
 class Dispatcher:
-    def __init__(self, host: Binding, edit, resources: Resources, lookup: Lookup | None):
+    def __init__(self, host: Binding, edit, resources: Resources, lookup: Lookup | None, owned):
         self.host, self.edit, self.lookup = host, edit, lookup
         self.resources = resources
+        self.owned = owned
 
     async def advance(
         self,
@@ -54,7 +55,8 @@ class Dispatcher:
         # Capture the validated generation before any source read or queue wait.
         # Every forward transition checks it again in its own short transaction.
         current = self.host.restore(state)
-        edit = partial(self.edit, valid=self.host.fence(current.values()))
+        valid = self.host.fence(current.values())
+        edit = partial(self.edit, valid=valid)
         run, step, work = self.host.local(state, t, task, now)
         rid, tid, epoch = state.run_id, t.task_id, state.epoch
         await self._verify(run, work, step, first=not t.started_us)
@@ -75,6 +77,8 @@ class Dispatcher:
             call = state.invocation(t.current)
             if call.stage == "unknown":
                 checked.add(call.call_id)
+                if not valid():
+                    raise PermissionError("stale grant")
                 outcome = await self._query(state, call, run.deadline - monotonic())
                 await self._commit(state, call.ticket(rid), outcome, run.deadline)
                 return
@@ -113,11 +117,22 @@ class Dispatcher:
         # No dispatch liability is created while waiting. Approval, authority,
         # deadline and ownership are rechecked at reserve, intent and confirmation.
         kind = "tools" if t.proposals else "models"
+        until = run.deadline
+        if t.question:
+            expiry = state.interaction(t.question).expires_us
+            until -= (state.deadline_us - expiry) / 1_000_000
         async with self.resources._permit(
-            kind, group=group, timeout=run.deadline - monotonic()
+            kind, group=group, timeout=until - monotonic()
         ) as queued:
             if queued:
+                # Other tasks may settle expensive reservations during the wait.
+                # Rebuild the visible balance before asking for the next action.
+                state, clock = await self.owned(rid, epoch)
                 self.host.restore(state)
+                run.ledger = state.ledger()
+                run.deadline = min(
+                    run.deadline, monotonic() + (state.deadline_us - clock) / 1_000_000
+                )
                 await self._verify(run, work)
             if t.proposals:
                 auth = prepare_tool(task, self.host.tools, t)

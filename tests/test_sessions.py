@@ -32,6 +32,11 @@ class Queue(Local):
             raise StoreError
         return result
 
+    async def discover(self, scope, *, after=0, limit=100, active_only=True):
+        if active_only:
+            return await super().discover(scope, after=after, limit=limit)
+        return tuple(sorted(i for s, i in self.rows if s == scope and i > after))[:limit]
+
     def for_start(self, scope, sid, edit):
         parent = self
 
@@ -330,3 +335,172 @@ async def test_broken_host_plan_can_be_cancelled_or_expire_before_rebuild():
         "completed",
     ]
     assert len(script.calls) == 1 and not goals(script)[0]["prior_questions"]
+
+
+@pytest.mark.parametrize("operation", ["drive", "cancel"])
+async def test_revocation_during_run_lock_does_not_mutate_or_cancel(operation):
+    db, script = Queue(), Script(ASK)
+    api = host(db, script)
+    sid = (await api.create()).id
+    rid = (await api.submit(sid, "private", key="1", sequence=1)).id
+    assert (await api.drive(sid))["status"] == "waiting_human"
+    before = db.runs.row()
+    async with db.runs.lock:
+        job = asyncio.create_task(
+            api.drive(sid) if operation == "drive" else api.cancel(sid, rid)
+        )
+        await asyncio.sleep(0)
+        assert not job.done()
+        script.access = "rotated"
+    with pytest.raises(PermissionError):
+        await job
+    assert db.runs.row() == before
+
+
+@pytest.mark.parametrize("point", ["read", "lookup"])
+async def test_revoked_reconciliation_checks_before_lookup_and_after_metering(point):
+    from agentx.runtime import Receipt
+
+    db, script = Queue(), Script(TimeoutError())
+
+    async def receipt(t):
+        if point == "lookup":
+            script.access = None
+        script.probes.append(t)
+        return Receipt(t, usage=(80, 20))
+
+    api = host(
+        db,
+        script,
+        plan=lambda _: Plan(script, (), (Task("a", "q", ()),), limits=LIMITS, lookup=receipt),
+    )
+    sid = (await api.create()).id
+    rid = (await api.submit(sid, "private", key="1", sequence=1)).id
+    assert (await api.drive(sid))["status"] == "waiting_receipt"
+    read = db.runs.read
+
+    async def wrapped(scope, rid):
+        row = await read(scope, rid)
+        if point == "read":
+            script.access = None
+        return row
+
+    db.runs.read = wrapped
+    with pytest.raises(PermissionError):
+        await api.reconcile(sid, rid, script.calls[0].call_id)
+    assert len(script.probes) == int(point == "lookup")
+    assert bool(db.runs.row()["calls"][0]["metered_us"]) == (point == "lookup")
+
+
+async def test_subject_specific_unshareable_preference_blocks_shared_default():
+    from io import StringIO
+
+    from agentx.memory import Command, Memory, Slot
+    from agentx.memory_demo import CASE, OWNER, disposable
+    from agentx.memory_sources import Note, Sources
+    from agentx.memory_sql import SQLStore
+    from agentx.observability import Observability
+    from agentx.runtime_memory import Preferences
+
+    async with disposable() as store, Observability(stream=StringIO()) as obs:
+        notes = (
+            Note(key="general", version=1, kind="declaration", text="sales", share=True),
+            Note(key="special", version=1, kind="declaration", text="cash", share=False),
+        )
+        sources = Sources(CASE, notes=notes)
+        memory = Memory(SQLStore(store), sources, obs, OWNER)
+        for n, subject in zip(notes, (None, "A"), strict=True):
+            slot = Slot(kind="identity", topic="focus", subject=subject)
+            await memory.write(
+                Command(
+                    key=n.key,
+                    action="declare",
+                    expected=0,
+                    reason="test",
+                    slot=slot,
+                    refs=(await sources.pin("note", n.key, 1),),
+                )
+            )
+        db, script = Queue(), Script(PLAIN, PLAIN)
+
+        def plan(ctx):
+            adapter = Preferences(memory, "research", ("focus",), subject=ctx.subject)
+            task = Task("check", "check", (), recall=adapter.recall, verify=adapter.verify)
+            return Plan(script, (), (task,))
+
+        api = host(db, script, user=CASE.user, app=CASE.app, partition=CASE.space, plan=plan)
+        sid = (await api.create()).id
+        for i, sub in enumerate(("A", "B"), 1):
+            await api.submit(sid, "q", key=str(i), sequence=i, subject=sub)
+        await api.drive(sid)
+        assert not script.inputs[0]["items"]
+        [item] = script.inputs[1]["items"]
+        assert "模拟" in item["summary"] and "sales" in item["summary"]
+
+
+async def test_recall_question_is_current_and_bounded_even_with_long_history():
+    from agentx.memory import Query
+
+    questions = []
+
+    async def recall(question):
+        questions.append(Query(scene="study", question=question).question)
+        return ()
+
+    async def verify(_):
+        return True
+
+    db, script = Queue(), Script(PLAIN, PLAIN, PLAIN, PLAIN)
+    api = host(
+        db,
+        script,
+        plan=lambda _: Plan(
+            script, (), (Task("a", "check", (), recall=recall, verify=verify),)
+        ),
+    )
+    sid = (await api.create(constraints="other constraint")).id
+    messages = ["a" * 650, "b" * 650, "c" * 650, "d" * 8000]
+    for i, msg in enumerate(messages, 1):
+        await api.submit(sid, msg, key=str(i), sequence=i, subject="A")
+    await api.drive(sid)
+    assert questions == [m[:2048] for m in messages]
+    assert len(script.inputs) == 4
+    assert goals(script)[-1]["question"] == messages[-1]
+
+
+async def test_closed_but_unsettled_is_discoverable_after_restart():
+    from agentx.runtime import Receipt
+
+    db, script = Queue(), Script(TimeoutError())
+
+    def fresh(user="me"):
+        return host(
+            db,
+            script,
+            user=user,
+            plan=lambda _: Plan(
+                script, (), (Task("a", "q", ()),), limits=LIMITS, lookup=script.lookup
+            ),
+        )
+
+    api = fresh()
+    await api.create(session_id=1)
+    sid = (await api.create(session_id=2)).id
+    rid = (await api.submit(sid, "read", key="1", sequence=1)).id
+    assert (await api.drive(sid))["status"] == "waiting_receipt"
+    ticket = script.calls[0]
+    await api.cancel(sid, rid)
+    await api.close(sid)
+    reopened = fresh()
+    assert not await reopened.list_active()
+    assert not await fresh("stranger").list_sessions()
+    [cursor] = await reopened.list_sessions(limit=1)
+    [found] = await reopened.list_sessions(after=cursor)
+    [item] = await reopened.list_runs(found)
+    info = await reopened.get_status(found, item.id)
+    assert info["unsettled"] and info["budget"]["held_tokens"] == 10000
+    script.receipts[ticket.call_id] = Receipt(ticket, usage=(80, 20))
+    assert await reopened.reconcile(found, item.id, ticket.call_id)
+    after = await reopened.get_status(found, item.id)
+    assert after["status"] == "cancelled"
+    assert not after["budget"]["held_tokens"] and after["budget"]["cost_micros"] == 240
