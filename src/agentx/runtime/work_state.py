@@ -92,6 +92,7 @@ class BoundInputs:
     results: dict[str, str]
     details: dict[str, str] = field(repr=False)
     verify: Verify = field(repr=False)
+    over_capacity: bool = False
 
     async def __call__(self, rows: tuple[Item, ...]) -> bool:
         # Summary and version are checked by _combine. A later authorized read

@@ -3,11 +3,13 @@
 from dataclasses import dataclass, field, replace
 
 from agentx.llm import encode, fingerprint
-from agentx.runtime.contracts import Recall, Task, Verify
+from agentx.runtime.context import _INSTRUCTIONS
+from agentx.runtime.contracts import Limits, Recall, Task, Tool, Verify, action_schema
 from agentx.runtime.critic import Check, ReviewPolicy
 from agentx.runtime.planning.context import PlanningContext, protocol
 from agentx.runtime.planning.contracts import PlanDraft
 from agentx.runtime.planning.validation import InvalidPlan
+from agentx.runtime.review_prompt import CANDIDATE, DRAFT_GUIDE, REVIEW, REVIEW_GUIDE
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -148,3 +150,37 @@ class Planning:
                 )
             )
         return tuple(result)
+
+
+def check_capacity(tasks: tuple[Task, ...], tools: dict[str, Tool], limits: Limits):
+    """Reject graphs whose non-removable fields alone overflow an execution turn.
+
+    The actual wire, tool results and candidate size are still checked at dispatch.
+    Do not give a provider the proposed graph (even for sizing) before approval.
+    """
+    schema = action_schema()
+    for i, task in enumerate(tasks):
+        policy = task.review
+        catalog = [tools[k].describe() for k in task.tools]
+        review = dict(
+            level=policy.level,
+            objective=policy.objective,
+            criteria=policy.criteria,
+            required_tools=policy.required_tools,
+            guided=True,
+            steps=[
+                dict(key=t.key, criteria=t.review.criteria) for t in tasks if t.key != task.key
+            ]
+            if policy.level == "global"
+            else [],
+        )
+        for deciding in (False, True):
+            data = dict(goal=task.goal, require_refs=True, tools=catalog, review=review)
+            instructions = _INSTRUCTIONS + CANDIDATE + DRAFT_GUIDE
+            if deciding:
+                data.update(tools=[], available_tools=catalog)
+                instructions = REVIEW + REVIEW_GUIDE
+            if len(encode([instructions, encode(data), schema]).encode()) > limits.input_bytes:
+                raise InvalidPlan(
+                    "context", f"tasks.{i}", "任务必需上下文超限，请精简目标或验收条件。"
+                )

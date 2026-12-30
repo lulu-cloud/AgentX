@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import pytest
 from test_critic import DRAFT, OK
-from test_reliable_runtime import PAGE, READ, Local, Script
+from test_reliable_runtime import PAGE, READ, Local, Script, action
 from test_routing import channel, pair
 from test_sessions import Queue
 from test_sessions import host as session_host
@@ -21,6 +21,7 @@ from agentx.runtime import (
     ReliableRuntime,
     Task,
 )
+from agentx.runtime.critic import Claim, Draft, candidate_action
 from agentx.runtime.store import InvalidCheckpoint, StoreError
 from agentx.sessions import Plan
 
@@ -622,3 +623,186 @@ async def test_cli_style_planner_subscription_stays_unpriced_and_shares_run_quot
     assert budget["cost_micros"] is None and budget["known_cost_micros"] == 6 * 280
     assert budget["unpriced_calls"] == [status["calls"][1]["call_id"]]
     assert (await rt.get_plan(rid))["proposed"]["budget"]["known_cost_micros"] == 280
+
+
+@pytest.mark.parametrize("confirm", [True, False])
+async def test_feasibility_needs_one_affordable_and_permitted_read(confirm):
+    providers = channels(
+        routes=(dict(SINGLE, task=dict(READ_SPEC, suggested_tools=["read", "fee"])),)
+    )
+    writer = providers.executor.provider
+    tools = (
+        writer.tool(policy=Policy.REQUIRE_APPROVAL),
+        writer.tool(name="fee", cost_micros=1_000_001),
+    )
+    db, rt, rid = await start(
+        providers,
+        require_approval=confirm,
+        limits=replace(LIMITS, max_questions=int(confirm)),
+        options=dict(tools=tools),
+        max_repairs=0,
+    )
+    status = await rt.recover(rid)
+    assert status["reason"] == "invalid_plan" and not writer.calls
+    assert "plan.approved" not in db.commits and not await rt.pending(rid)
+    assert (await rt.get_plan(rid))["attempts"][0]["errors"][0]["code"] == "combined_budget"
+
+
+@pytest.mark.parametrize("fee,valid", [(900_000, False), (400_000, True)])
+async def test_a_question_cannot_be_spent_on_two_different_branches(fee, valid):
+    first = dict(READ_SPEC, suggested_tools=["read", "fee"])
+    final = dict(END, depends_on=["read_note", "second"], inputs=["read_note", "second"])
+    providers = channels(dict(GRAPH, tasks=[first, dict(first, key="second"), final]))
+    writer = providers.executor.provider
+    tools = (
+        writer.tool(policy=Policy.REQUIRE_APPROVAL),
+        writer.tool(name="fee", cost_micros=fee),
+    )
+    _, rt, rid = await start(
+        providers,
+        limits=replace(LIMITS, max_questions=2),
+        options=dict(tools=tools),
+        max_repairs=0,
+    )
+    status = await rt.recover(rid)
+    assert status["status"] == ("waiting_human" if valid else "failed")
+    assert not writer.calls
+
+
+@pytest.mark.parametrize("field", ["single", "step", "global"])
+async def test_whitespace_rules_behave_identically_in_protocol_and_critic(field):
+    bad = dict(READ_SPEC, acceptance_criteria=["\x1c"])
+    if field == "single":
+        models = channels(routes=(dict(SINGLE, task=bad), SINGLE))
+    else:
+        invalid = (
+            dict(GRAPH, tasks=[bad, END])
+            if field == "step"
+            else dict(GRAPH, completion_criteria=["\x1f"])
+        )
+        models = channels(invalid, GRAPH)
+    _, rt, rid = await start(models)
+    assert (await rt.recover(rid))["status"] == "waiting_human"
+    attempts = (await rt.get_plan(rid))["attempts"]
+    assert attempts[-2]["errors"][0]["code"] == "invalid_schema"
+    assert not attempts[-1]["errors"]
+
+
+async def test_mandatory_fields_exceed_context_before_approval_or_business_dispatch():
+    task = dict(READ_SPEC, acceptance_criteria=["x" * 4000])
+    models = channels(routes=(dict(SINGLE, task=task), SINGLE))
+    _, rt, rid = await start(models, limits=replace(LIMITS, input_bytes=9000))
+    status = await rt.recover(rid)
+    assert status["status"] == "waiting_human" and calls(status) == ["router", "router"]
+    attempts = (await rt.get_plan(rid))["attempts"]
+    assert attempts[0]["errors"][0]["code"] == "context" and not attempts[1]["errors"]
+
+
+async def test_preview_does_not_consume_a_hypothetical_confirmation_or_execution():
+    providers = channels(routes=(SINGLE,))
+    _, rt, rid = await start(
+        providers, route_only=True, limits=replace(LIMITS, max_calls=1, max_questions=0)
+    )
+    status = await rt.recover(rid)
+    assert status["reason"] == "route_only" and calls(status) == ["router"]
+    assert not await rt.pending(rid) and not (await rt.get_plan(rid))["approval"]
+
+
+@pytest.mark.parametrize("after_answer", [True, False])
+async def test_only_settlement_within_original_held_ticket_may_change_pending_balance(
+    after_answer,
+):
+    providers = channels(Reply(encode(GRAPH), "planner-1", 0, 0))
+    _, rt, rid = await start(providers)
+    status = await rt.recover(rid)
+    assert status["status"] == "waiting_human"
+    (q,) = await rt.pending(rid)
+    (ticket,) = providers.planner.provider.calls
+    assert list(status["budget"]["unanswered_calls"]) == [ticket.call_id]
+    if after_answer:
+        await rt.respond(rid, q["request_id"], approved=True)
+    providers.executor.provider.receipts[ticket.call_id] = Receipt(ticket, usage=(100, 20))
+    assert await rt.reconcile(rid, ticket.call_id)
+    if not after_answer:
+        await rt.respond(rid, q["request_id"], approved=True)
+    done = await rt.recover(rid)
+    assert done["status"] == "completed" and done["budget"]["cost_micros"] == 7 * 280
+    assert (await rt.get_plan(rid))["approval"]["digest"] == q["fingerprint"]
+
+
+async def test_escaped_session_history_can_be_represented_without_queuing_forever():
+    models = channels(routes=(CHAT, CHAT))
+    db = Queue()
+    limits = replace(LIMITS, input_bytes=160000, call_tokens=170000)
+
+    def factory(ctx):
+        policy = config(
+            models,
+            options=dict(objective=ctx.message, requires_evidence=False, allow_direct=True),
+        )
+        return Plan(models, policy.context.tools, (), limits, planning=policy)
+
+    api = session_host(db, Script(), plan=factory)
+    sid = (await api.create()).id
+    original = "a" + "\x02" * 8191
+    await api.submit(sid, original, key="first", sequence=1)
+    await api.submit(sid, "next", key="second", sequence=2)
+    assert not await api.drive(sid)
+    assert [r.status for r in await api.list_runs(sid)] == ["completed", "completed"]
+    assert decode(models.router.provider.inputs[-1]["history"][0])["question"] == original
+
+
+@pytest.mark.parametrize("count,bytes_per_row", [(257, 2), (10, 106000)])
+async def test_oversized_join_stops_recipient_without_losing_approved_sources(
+    count, bytes_per_row
+):
+    items = tuple(Item("r" + str(i), "a" * bytes_per_row) for i in range(count))
+
+    async def verify(rows):
+        return set(rows) <= set(items)
+
+    async def read(opts):
+        return items[: count // 2] if opts.page == 1 else items[count // 2 :]
+
+    claims = [
+        Claim(
+            kind="fact",
+            text=str(start),
+            refs=[r.ref for r in items[start : start + 32]],
+            covers=[1],
+        )
+        for start in range(0, count, 32)
+    ]
+    reads = action("tools", calls=[("read", {"page": 1}), ("read", {"page": 2})])
+    graph = dict(GRAPH, tasks=[dict(READ_SPEC, tool_budget=2), END])
+    models = channels(
+        graph,
+        actions=(reads, candidate_action(Draft(claims=claims), complete=True)),
+        decisions=(OK,),
+    )
+    tool = models.executor.provider.tool(invoke=read, max_bytes=750_000)
+    limits = replace(
+        LIMITS,
+        input_bytes=1_300_000,
+        call_tokens=1_400_000,
+        tokens=3_000_000,
+        max_cost_micros=6_000_000,
+    )
+    _, rt, rid = await start(
+        models,
+        tool=tool,
+        verify=verify,
+        require_approval=False,
+        options=dict(items=()),
+        limits=limits,
+    )
+    result = await rt.recover(rid)
+    assert result["status"] == "partial"
+    assert result["tasks"][-1]["reason"] == "input_capacity"
+    assert not result["tasks"][-1]["started_us"]
+    assert len((await rt.get_result(rid))[0]["refs"]) == count
+    assert (await rt.get_reviews(rid))[0]["disposition"] == "PASS"
+    journal = await rt.get_plan(rid)
+    assert journal["approval"] and journal["lineage"][0]["result_ref"]
+    assert not journal["lineage"][-1]["dependencies"][0]["received"]
+    assert len(models.executor.provider.calls) == 2

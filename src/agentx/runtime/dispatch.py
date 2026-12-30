@@ -36,7 +36,7 @@ from agentx.runtime.transitions import (
     prepare_tool,
     use_response,
 )
-from agentx.runtime.work_state import dump_work
+from agentx.runtime.work_state import BoundInputs, dump_work
 
 
 class Dispatcher:
@@ -57,6 +57,8 @@ class Dispatcher:
         """One runnable step of one task. The scheduler never overlaps sibling turns
         of this same task. Independent tasks can race for the last reservation.
         """
+        if isinstance(task.verify, BoundInputs) and task.verify.over_capacity:
+            raise Exhausted("input_capacity")
         # Capture the validated generation before any source read or queue wait.
         # Every forward transition checks it again in its own short transaction.
         current = self.host.restore(state)

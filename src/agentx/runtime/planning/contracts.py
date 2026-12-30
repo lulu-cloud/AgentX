@@ -9,8 +9,10 @@ MAX_TOOLS = 125
 MAX_BYTES = 131_072
 
 
-def _bounded(cap: int):
+def _bounded(cap: int, *, required=False):
     def check(value: str) -> str:
+        if required and not value.strip():
+            raise ValueError("nonblank text required")
         if len(value.encode()) > cap:
             raise ValueError("UTF-8 byte limit exceeded")
         return value
@@ -20,7 +22,9 @@ def _bounded(cap: int):
 
 Key = Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")]
 ToolName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")]
-Text = Annotated[str, StringConstraints(pattern=r"\S", max_length=4096), _bounded(4096)]
+Text = Annotated[
+    str, StringConstraints(pattern=r"\S", max_length=4096), _bounded(4096, required=True)
+]
 
 
 class _Object(BaseModel):
@@ -52,7 +56,9 @@ class TaskSpec(_Object):
 
 class RouterDecision(_Object):
     route: Literal["DIRECT_RESPONSE", "SINGLE_TASK", "PLANNED_TASK", "CLARIFICATION"]
-    reason: Annotated[str, _bounded(2048)] = Field(pattern=r"\S", max_length=2048, repr=False)
+    reason: Annotated[str, _bounded(2048, required=True)] = Field(
+        pattern=r"\S", max_length=2048, repr=False
+    )
     answer: Annotated[str, _bounded(65_536)] = Field(max_length=65_536, repr=False)
     question: Annotated[str, _bounded(4096)] = Field(max_length=4096, repr=False)
     task: TaskSpec | None

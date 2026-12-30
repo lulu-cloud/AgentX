@@ -122,7 +122,9 @@ class PlanningContext:
             if value != "":
                 _text(value, 8192)
         for group, cap in (
-            (self.history, 16_384),
+            # JSON quoting can turn each of 8192 user bytes into six. Keep
+            # room for the Session envelope. Wire size is checked separately.
+            (self.history, 65_536),
             (self.clarifications, 65_536),
             (self.rules, 4096),
         ):

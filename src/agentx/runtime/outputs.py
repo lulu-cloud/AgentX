@@ -7,7 +7,7 @@ from agentx.llm import fingerprint
 from agentx.runtime.assessment import consistent
 from agentx.runtime.checkpoint import OPEN, Checkpoint, TaskState
 from agentx.runtime.context import _combine
-from agentx.runtime.contracts import Item, Task, Tool
+from agentx.runtime.contracts import Item, Task, Tool, checked_items
 from agentx.runtime.store import InvalidCheckpoint
 from agentx.runtime.work_state import BoundInputs, load_work
 
@@ -91,6 +91,12 @@ def _receiver(task: Task, originals: dict[str, Item], results: dict[str, str]) -
     for item in originals.values():
         _combine(initial, item if task.review.level == "global" else replace(item, detail=""))
 
+    try:
+        # Valid, unique items from multiple receipts can exceed a single Task's
+        # input envelope. Refuse this transfer without losing the source run.
+        checked_items(tuple(initial.values()), 1_048_576)
+    except ValueError:
+        return replace(task, verify=BoundInputs({}, {}, task.verify, over_capacity=True))
     details = {ref: fingerprint(i.detail) for ref, i in originals.items() if i.detail}
     return replace(
         task, initial=tuple(initial.values()), verify=BoundInputs(results, details, task.verify)
@@ -122,6 +128,8 @@ def derive(state, tasks, tools, ensure_current):
                 for item in produced[key]:
                     _combine(originals, item)
             task = tasks[t.task_id] = _receiver(task, originals, results)
+            if task.verify.over_capacity and t.started_us:
+                raise InvalidCheckpoint("oversized input was dispatched")
         if task.key in needed and t.status == "completed":
             ref = result_ref(state, t)
             if ref is None:

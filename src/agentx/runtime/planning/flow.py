@@ -7,6 +7,7 @@ from agentx.llm import ModelError, encode, fingerprint
 from agentx.runtime.budget import Exhausted
 from agentx.runtime.checkpoint import Checkpoint, TaskState
 from agentx.runtime.contracts import Limits
+from agentx.runtime.planning.compiler import check_capacity
 from agentx.runtime.planning.context import build_request
 from agentx.runtime.planning.records import Approval, Attempt, Version, as_balance, plan_id
 from agentx.runtime.planning.validation import InvalidPlan, Validator
@@ -51,13 +52,14 @@ def _validate(host, state, attempt, budget):
     ctx = host.planning.with_answers(state.humans)
     limits = Limits(**state.limits)
     original = as_balance(budget)
-    if host.planning.require_approval:
+    if host.planning.require_approval and not host.planning.route_only:
         budget = replace(budget, questions=budget.questions + 1)
     validator = Validator(
         ctx,
         limits,
         budget,
         priced_roles=frozenset(r for r, d in state.routes.items() if not d.subscription),
+        route_only=host.planning.route_only,
     )
     if attempt.role == "router":
         decision = validator.route(attempt.raw)
@@ -67,6 +69,7 @@ def _validate(host, state, attempt, budget):
     else:
         decision, draft = None, validator.plan(attempt.raw)
     tasks = host.planning.compile(ctx, draft)
+    check_capacity(tasks, host.tools, limits)
     version = Version(
         plan_id=plan_id(state),
         source_call=attempt.call_id,
@@ -98,10 +101,24 @@ def restore(state: Checkpoint, host):
 
 def check_balance(state):
     version = state.planning.proposed
-    # Creating the confirmation itself consumed one question. Every other
-    # allocation must still be identical before the decision can take effect.
+    # The question itself consumes one slot. A late usage proof may only
+    # settle the exact original tickets within their full reservation.
     original = version.balance()
-    if state.budget() != replace(original, questions=original.questions + 1):
+    expected = replace(original, questions=original.questions + 1)
+    if state.frozen:
+        raise PermissionError("budget frozen")
+    if state.budget() == expected:
+        return
+    outstanding = set(original.unanswered_calls)
+    prior = state.model_copy(
+        update={
+            "calls": [
+                c.model_copy(update={"metered_us": 0}) if c.call_id in outstanding else c
+                for c in state.calls
+            ]
+        }
+    )
+    if prior.budget() != expected:
         raise PermissionError("approval balance changed")
 
 

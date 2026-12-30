@@ -96,8 +96,8 @@ def _graph(plan: PlanDraft, ctx: PlanningContext):
 
 def _reads(
     t: TaskSpec, path: str, allowed: dict[str, Tool], context_tools: tuple[str, ...]
-) -> tuple[int, int, int]:
-    """Minimum feasible tool decisions, fixed charges and approval questions."""
+) -> dict[tuple[int, int], int]:
+    """Minimum cost for each *jointly* feasible (model decisions, approvals) pair."""
     from agentx.runtime.contracts import Policy
 
     keys = set(t.suggested_tools)
@@ -112,15 +112,31 @@ def _reads(
         choices = set()
     if t.tool_budget < len(must) + bool(choices) or (not keys and t.tool_budget):
         raise InvalidPlan("tool_budget", path + ".tool_budget", "建议次数须覆盖所需读取。")
-    # For alternatives use lower bounds independently. The Runtime checks actual
-    # choices against the live ledger and the approval policy at dispatch.
     approval = sum(allowed[k].policy is Policy.REQUIRE_APPROVAL for k in must)
     cost = sum(allowed[k].cost_micros for k in must)
-    if choices:
-        approval += all(allowed[k].policy is Policy.REQUIRE_APPROVAL for k in choices)
-        cost += min(allowed[k].cost_micros for k in choices)
-    batched = len(must) + bool(choices) - approval
-    return approval + (batched + 7) // 8, cost, approval
+    # An expensive direct read cannot lend its lack of approval to a cheap
+    # gated read. There are at most two alternatives after grouping by policy.
+    options = {}
+    for key in sorted(choices) or [None]:
+        questions = approval + int(
+            key is not None and allowed[key].policy is Policy.REQUIRE_APPROVAL
+        )
+        batched = len(must) + bool(choices) - questions
+        charge = cost + (allowed[key].cost_micros if key else 0)
+        pair = (questions + (batched + 7) // 8, questions)
+        options[pair] = min(charge, options.get(pair, charge))
+    return options
+
+
+def _combine_reads(totals, options):
+    # Each task contributes at most one optional read, so this table has
+    # at most (number of tasks + 1)^2 cells. No script is selected or returned.
+    result = {}
+    for (calls, questions), cost in totals.items():
+        for (dc, dq), extra in options.items():
+            pair, charge = (calls + dc, questions + dq), cost + extra
+            result[pair] = min(charge, result.get(pair, charge))
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +145,7 @@ class Validator:
     limits: Limits
     budget: Budget
     priced_roles: frozenset[str] = frozenset()
+    route_only: bool = False
 
     def route(self, text: str) -> RouterDecision:
         decision = _parse(RouterDecision, text)
@@ -185,7 +202,7 @@ class Validator:
         known = {tool.name for tool in ctx.tools}
         allowed = {tool.name: tool for tool in ctx.allowed_tools()}
         assigned = set()
-        decisions = cost = approvals = 0
+        totals = {(0, 0): 0}
         for index, t in enumerate(plan.tasks):
             path = f"tasks.{index}"
             if t.data_cutoff != ctx.data_cutoff:
@@ -211,13 +228,23 @@ class Validator:
                     "required_scope", path, "必查工具须为宿主指定且在建议范围内。"
                 )
             assigned.update(t.required_tools)
-            calls, charge, questions = _reads(t, path, allowed, ctx.context_tools)
-            decisions += calls
-            cost += charge
-            approvals += questions
+            totals = _combine_reads(totals, _reads(t, path, allowed, ctx.context_tools))
         if assigned != set(ctx.required_tools):
             raise InvalidPlan("missing_required", "tasks", "将全部必查工具分配到相关任务。")
-        self._budget(plan, decisions, cost, approvals)
+        if self.route_only:
+            return  # Diagnostic only. There will be no execution reservation.
+        errors = {}
+        for (calls, questions), cost in totals.items():
+            try:
+                self._budget(plan, calls, cost, questions)
+                return
+            except InvalidPlan as error:
+                errors[str(error)] = error
+        if len(errors) == 1:
+            raise next(iter(errors.values()))
+        raise InvalidPlan(
+            "combined_budget", "tasks", "没有同时满足读取费用、审批与调用预算的一组选择。"
+        )
 
     def _budget(self, plan: PlanDraft, decisions: int, charge: int, approvals: int):
         from agentx.runtime.budget import Ledger
