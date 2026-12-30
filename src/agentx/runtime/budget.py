@@ -39,6 +39,7 @@ class Ledger:
         self.input = self.output = self.cost = 0
         self.pending: set[int] = set()
         self.closed: set[int] = set()
+        self.subscriptions: set[int] = set()
         self.frozen = False
 
     @property
@@ -53,7 +54,7 @@ class Ledger:
     def snapshot(self) -> Budget:
         c = self.limits
         held = len(self.pending) * c.call_tokens
-        cost = len(self.pending) * self.ceiling
+        cost = len(self.pending - self.subscriptions) * self.ceiling
         return Budget(
             self.calls,
             self.iterations,
@@ -94,8 +95,8 @@ class Ledger:
             raise Exhausted("calls")
         self.iterations += 1
 
-    def reserve(self, call_id: int):
-        self.check(self.ceiling)
+    def reserve(self, call_id: int, *, subscription: bool = False):
+        self.check(0 if subscription else self.ceiling)
         if call_id in self.pending or call_id in self.closed:
             raise ValueError("duplicate call")
         if self.calls >= self.limits.max_calls:
@@ -104,6 +105,8 @@ class Ledger:
             raise Exhausted("tokens")
         self.calls += 1
         self.pending.add(call_id)
+        if subscription:
+            self.subscriptions.add(call_id)
 
     def settle(self, call_id: int, reply: Reply):
         if call_id in self.closed:
@@ -124,7 +127,8 @@ class Ledger:
         self.input += incoming
         self.output += outgoing
         c = self.limits
-        self.cost += incoming * c.input_micros + outgoing * c.output_micros
+        if call_id not in self.subscriptions:
+            self.cost += incoming * c.input_micros + outgoing * c.output_micros
         if incoming + outgoing > c.call_tokens or outgoing > c.output_tokens:
             self.frozen = True
             raise Exhausted("overspend")

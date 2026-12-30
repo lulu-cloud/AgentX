@@ -1,7 +1,7 @@
 """Versioned, bounded recovery state. No Python object graph, prompts or trace replay."""
 
 from dataclasses import asdict, replace
-from typing import Literal
+from typing import Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
@@ -10,6 +10,7 @@ from agentx.runtime.assessment import Round, consistent
 from agentx.runtime.budget import Exhausted, Ledger
 from agentx.runtime.contracts import Call, Limits
 from agentx.runtime.receipts import Ticket
+from agentx.runtime.routing import Destination, Role
 from agentx.runtime.store import InvalidCheckpoint
 
 type Stop = Literal[
@@ -47,6 +48,7 @@ class Invocation(_Data):
     iteration: PositiveInt
     kind: Literal["model", "tool"]
     name: str
+    role: Role | None = Field(default=None, exclude_if=lambda value: value is None)
     operation: str
     fingerprint: str
     retry_of: PositiveInt | None = None
@@ -171,6 +173,7 @@ class Checkpoint(_Data):
     run_id: PositiveInt
     binding: str
     adapter: str
+    routes: dict[Role, Destination] = Field(default_factory=dict, exclude_if=lambda v: not v)
     limits: dict
     created_us: int
     deadline_us: int
@@ -246,6 +249,8 @@ class Checkpoint(_Data):
             ledger.iterations += 1
             ledger.calls += 1
             ledger.pending.add(c.call_id)
+            if c.role and self.routes[c.role].subscription:
+                ledger.subscriptions.add(c.call_id)
             if c.metered_us:
                 try:
                     ledger.settle(c.call_id, Reply("", None, c.input_tokens, c.output_tokens))
@@ -268,25 +273,45 @@ class Checkpoint(_Data):
         """Operational data only. Candidate content requires separate authorization."""
         limits = Limits(**self.limits)
         calls = []
+        budget = asdict(self.budget())
+        unpriced = []
         for c in self.calls:
             row = c.model_dump(exclude={"result", "result_refs"})
             row["metered"] = bool(c.metered_us)
             row["reconciliation"] = (
                 "manual" if c.owed and c.review_us <= now else "pending" if c.owed else "clear"
             )
+            dest = self.routes[c.role] if c.role else None
+            if dest:
+                row.update(requested_model=dest.model, subscription=dest.subscription)
+                if dest.subscription and c.sent_us:
+                    unpriced.append(c.call_id)
             if c.kind == "tool":
                 row["cost_micros"] = c.reserved_micros if c.sent_us else 0
             else:
                 row["cost_micros"] = (
                     c.input_tokens * limits.input_micros
                     + c.output_tokens * limits.output_micros
-                    if c.metered_us
+                    if c.metered_us and not (dest and dest.subscription)
                     else None
                 )
             calls.append(row)
+        if self.routes:
+            budget.update(known_cost_micros=budget["cost_micros"], unpriced_calls=unpriced)
+            if unpriced or budget["unanswered_calls"]:
+                budget["cost_micros"] = None
         return {
             **self.model_dump(
-                exclude={"tasks", "calls", "humans", "binding", "scope", "limits", "adapter"}
+                exclude={
+                    "tasks",
+                    "calls",
+                    "humans",
+                    "binding",
+                    "scope",
+                    "limits",
+                    "adapter",
+                    "routes",
+                }
             ),
             "tasks": [
                 t.model_dump(
@@ -320,7 +345,7 @@ class Checkpoint(_Data):
                 )
                 for q in self.humans
             ],
-            "budget": asdict(self.budget()),
+            "budget": budget,
         }
 
     def detach(self, task: TaskState):
@@ -394,6 +419,7 @@ class Checkpoint(_Data):
         limits = ledger.limits
         if (
             not self.tasks
+            or (self.routes and set(self.routes) != set(get_args(Role)))
             or self.limits != asdict(limits)
             or self.deadline_us != self.created_us + micros(limits.timeout_s)
             or self.active != (self.status in OPEN)
@@ -422,6 +448,19 @@ class Checkpoint(_Data):
             return False
         for c in self.calls:
             t = self.task(c.task_id)
+            expected = ledger.ceiling
+            if self.routes and c.kind == "model":
+                role = (
+                    next((r.level for r in t.reviews if r.target == c.review_target), None)
+                    if c.review_target
+                    else "executor"
+                )
+                if not role or c.role != role or c.name != self.routes[role].name:
+                    return False
+                if self.routes[role].subscription:
+                    expected = 0
+            elif c.role:
+                return False
             if (
                 t.attempt_id != c.attempt_id
                 or bool(c.sent_us) != (c.stage not in ("prepared", "released"))
@@ -443,7 +482,7 @@ class Checkpoint(_Data):
                     c.kind == "model"
                     and (
                         c.reserved_tokens != limits.call_tokens
-                        or c.reserved_micros != ledger.ceiling
+                        or c.reserved_micros != expected
                         or (
                             not c.metered_us
                             and (c.input_tokens is not None or c.output_tokens is not None)

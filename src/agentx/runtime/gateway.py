@@ -13,6 +13,7 @@ from agentx.runtime.contracts import Limits, Task, Tool, _text
 from agentx.runtime.executor import Executor, TaskSlots
 from agentx.runtime.lifecycle import ACTIVE, Event, Question, Run, RunResult, Status
 from agentx.runtime.resources import Resources, configured
+from agentx.runtime.routing import RoleProviders
 
 _DEFAULTS = Limits()
 
@@ -58,6 +59,8 @@ class Runtime:
             or any(type(t) is not Task for t in tasks)
         ):
             raise ValueError("invalid request")
+        if isinstance(self._provider, RoleProviders):
+            raise ValueError("role routing requires durable execution")
         if any(t.review for t in tasks):
             raise ValueError("review requires durable execution")
         if (validate := getattr(self._provider, "validate_limits", None)) is not None:

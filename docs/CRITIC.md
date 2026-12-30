@@ -50,3 +50,25 @@ uv run --locked pytest -q tests/test_critic.py tests/test_runtime_adapters.py
 ```
 
 [双会话强杀](../tests/mysql_critic_recovery.py)与[合成研究四版回读](../tests/mysql_critic_loop.py)由现有隔离 MySQL 入口执行，包含真实子进程退出、竞争写与回执核对。合成应用用目标假设的新评估决定支持或削弱，有新增反证时禁止调高评价。相同文字只修改主张类型不能改变假设方向。该判断限此夹具，通用层没有研究立场。模型与人类点击为脚本模拟。见[实现决策](adr/0015-critic.md)。这不验证真实模型的判断正确率、跨主机调度或生产写入。
+
+## 静态选择执行和审查端
+
+向 ReliableRuntime 或会话 Plan 传入下面的角色表即可沿用现有固定图。代码删去客户端与授权实现。`allow_share` 是本地同步检查，按角色、服务、请求模型和当前整份请求核对可见范围。只有明确返回 True 才允许继续。宿主必须将分享规则修订和撤权代际纳入身份。
+
+```python
+from agentx.runtime import RoleProviders, Route
+
+reader = Route(review_client, subscription=True, allow_unreported=True)
+routes = RoleProviders(
+    executor=Route(writer_client),
+    step=reader,
+    global_=reader,
+    stalled=reader,
+    revision="scope/1",
+    share=allow_share,
+)
+```
+
+[受限传输](../src/agentx/structured_codex.py)在一次性目录执行单次结构化分析。审查只填 Verdict，执行器可填带 Claim 的交稿、信息不足、澄清或工具提议。引用从每条主张推导，实际工具继续由宿主执行。guided 只收窄当前投影中的编号和引用。CLI 要求显式提供缺省字段，与原生函数协议存在传输差异。缺失模型名只能由已明确配置的订阅通道接受，回报不符不能使用。输出 Token 只能在回执到达时检查，无法承诺服务端硬截断。
+
+订阅启动要先单独启用同一个 CodexTrial。失败仍占号，禁止按任务重建目录。旧 RuntimeCodex 的默认限制不变。调用记录按 role 对账，计价部分见 known_cost_micros。含未计价票时总价未知。详见 [ADR 0016](adr/0016-role-providers.md)。用 `uv run --locked --offline pytest -q tests/test_routing.py tests/test_structured_codex.py` 验证，无需任何真实账户。

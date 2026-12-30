@@ -370,3 +370,22 @@ Phase 6 的两层审查都由 Runtime 消费回执。局部任务可以申请补
 工具调用前由程序校验工具权限、资源范围和参数。外部文本不得改变权限。轨迹默认只存脱敏诊断信息，原文读取和评估导出分别授权。
 
 技术选型见 [Phase 1 决策记录](adr/0003-persistence.md)。4GB 共机必须先实测容量，验收条件见 [Phase 9](ROADMAP.md#phase-9)。
+
+## Phase 6A 的静态角色边界
+
+[ADR 0016](adr/0016-role-providers.md) 让宿主在创建 Run 时一次选定四种职责的目的地。表里可以多次出现同一提供方。模型返回的正文和参数都不能选路。进程内 Runtime 保持单通道。
+
+```mermaid
+flowchart LR
+    Host[应用与授权代际] --> Bind[运行身份和角色表]
+    Bind --> Pending{当前待办}
+    Pending -->|执行| Writer[固定执行端]
+    Pending -->|局部或汇总或停滞| Judge[对应审查端]
+    Writer --> Check[分享复核与共享额度]
+    Judge --> Check
+    Check --> Provider[一次结构化请求]
+    Provider --> Ticket[按原票据结算和检查]
+    Ticket --> Pending
+```
+
+目的地只描述选中的适配器。材料进入适配器估量和实际发送前都要通过分享检查。业务工具走原有受控调用路径。宿主实验计数独立于单个 Run，重建 Run 不返还供应商名额。

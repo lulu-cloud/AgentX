@@ -7,7 +7,7 @@ from typing import Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
 from agentx.llm import Provider, encode, fingerprint
-from agentx.runtime import Limits, Task, Tool
+from agentx.runtime import Limits, RoleProviders, Task, Tool
 from agentx.runtime.checkpoint import OPEN, Phase
 from agentx.runtime.receipts import Lookup
 from agentx.runtime.store import InvalidCheckpoint, RunStore
@@ -102,7 +102,7 @@ class Context:
 class Plan:
     """Recreated by a trusted, local factory for each operation, including recovery."""
 
-    provider: Provider = field(repr=False)
+    provider: Provider | RoleProviders = field(repr=False)
     tools: tuple[Tool, ...]
     tasks: tuple[Task, ...]
     limits: Limits = Limits()

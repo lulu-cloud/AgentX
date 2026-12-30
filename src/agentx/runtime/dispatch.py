@@ -6,7 +6,7 @@ from dataclasses import asdict
 from functools import partial
 from time import monotonic
 
-from agentx.llm import ModelError, Request, fingerprint
+from agentx.llm import ModelError, Provider, Request, fingerprint
 from agentx.runtime.assessment import pending
 from agentx.runtime.binding import Binding
 from agentx.runtime.budget import Exhausted
@@ -16,6 +16,7 @@ from agentx.runtime.lifecycle import call_once
 from agentx.runtime.receipts import Lookup, Receipt, Ticket, _ticket
 from agentx.runtime.resources import Resources, WaitGroup
 from agentx.runtime.review import projection
+from agentx.runtime.routing import Role, RoleProviders
 from agentx.runtime.settlement import (
     Outcome,
     agrees,
@@ -143,16 +144,27 @@ class Dispatcher:
                 return
             run.ledger.start_iteration()
             step.iteration += 1
+            provider, role, share = self.host.provider, None, None
+            review = pending(t)
+            if isinstance(provider, RoleProviders):
+                if not valid():
+                    raise PermissionError("stale grant")
+                role = review.level if review else "executor"
+                share = partial(provider.check, role)
+                provider = provider.select(role).provider
             with run.obs.span("runtime.context"):
                 request, _, visible = work.request(
                     run,
                     step,
                     {key: self.host.tools[key] for key in task.tools},
-                    self.host.provider,
+                    provider,
                     review=projection(state, t, work) if task.review else None,
-                    deciding=bool(pending(t)),
+                    deciding=bool(review),
+                    check_share=share,
                 )
-            await self._send(edit, state, t, run, work, request, visible, None, checked)
+            await self._send(
+                edit, state, t, run, work, request, visible, None, checked, provider, role
+            )
 
     @staticmethod
     async def _verify(run, work, step=None, *, first=False):
@@ -180,10 +192,16 @@ class Dispatcher:
         visible: dict[str, str],
         tool: _Prepared | None,
         checked: set[int],
+        provider: Provider | None = None,
+        role: Role | None = None,
     ):
         rid, tid, epoch = state.run_id, t.task_id, state.epoch
         key = tool.key if tool else fingerprint(asdict(request))
         kind = "tool" if tool else "model"
+        if role:
+            # Bind the ordinary receipt ticket to this exact role map and grant.
+            key = fingerprint([state.binding, role, key])
+            self.host.provider.check(role, request)
 
         def reserve(s: Checkpoint, n: int):
             step = s.task(tid)
@@ -201,8 +219,9 @@ class Dispatcher:
                 name = tool.tool.name
             else:
                 ledger.start_iteration()
-                ledger.reserve(cid)
-                name, cost = self.host.provider.name, ledger.ceiling
+                subscription = bool(role and s.routes[role].subscription)
+                ledger.reserve(cid, subscription=subscription)
+                name, cost = provider.name, 0 if subscription else ledger.ceiling
             c = Invocation(
                 call_id=cid,
                 task_id=tid,
@@ -210,6 +229,7 @@ class Dispatcher:
                 iteration=step.iteration + int(not tool),
                 kind=kind,
                 name=name,
+                role=role,
                 operation=s.operation(step, step.ready().index if tool else None),
                 fingerprint=key,
                 retry_of=retry,
@@ -228,6 +248,8 @@ class Dispatcher:
         cid = ticket.call_id
         await self._verify(run, work)
         ready = self._current(state, t, tool)
+        if role:
+            self.host.provider.check(role, request)
         run.check()
 
         def intent(s: Checkpoint, n: int):
@@ -274,10 +296,16 @@ class Dispatcher:
         before = monotonic()
         window = await edit(rid, confirm, epoch)
         ready = self._current(state, t, ready)
+        if role:
+            self.host.provider.check(role, request)
+            if fingerprint([state.binding, role, fingerprint(asdict(request))]) != key:
+                raise PermissionError("changed request")
         run.check()
         if monotonic() - before >= window:
             raise Busy("dispatch confirmation expired")
-        outcome = await self._invoke(state, ticket, request, ready, run.deadline, retry_of)
+        outcome = await self._invoke(
+            state, ticket, request, ready, run.deadline, retry_of, provider
+        )
         checked.add(cid)
         await self._commit(state, ticket, outcome, run.deadline)
 
@@ -295,23 +323,31 @@ class Dispatcher:
             t = state.task(ticket.task_id)
             # During a new invocation 'state' predates the reservation. A later
             # reconciliation instead uses the original dispatch, never the current phase.
-            deciding = next(
-                (bool(c.review_target) for c in state.calls if c.call_id == ticket.call_id),
-                bool(pending(t)),
-            )
+            prior = next((c for c in state.calls if c.call_id == ticket.call_id), None)
+            review = pending(t)
+            deciding = bool(prior.review_target if prior else review)
+            if state.routes and ticket.kind == "model":
+                role = prior.role if prior else review.level if review else "executor"
+                dest = state.routes[role]
+                if dest.name != ticket.name:
+                    return Outcome(None, None)
+                model, allow = dest.model, dest.allow_unreported
+            else:
+                model = self.host.provider.model if ticket.kind == "model" else ""
+                allow = state.limits["allow_unreported_model"]
             return inspect_receipt(
                 ticket,
                 receipt,
                 reviewed=bool(t.plan.get("review")),
                 deciding=deciding,
-                model=self.host.provider.model,
-                allow_unreported=state.limits["allow_unreported_model"],
+                model=model,
+                allow_unreported=allow,
                 tool=self.host.tools.get(ticket.name) if ticket.kind == "tool" else None,
             )
         except Exception:
             return Outcome(None, None)
 
-    async def _invoke(self, state, ticket, request, tool, deadline, retry_of):
+    async def _invoke(self, state, ticket, request, tool, deadline, retry_of, provider):
         obs = self.host.obs
         token = _ticket.set(ticket)
         cap = tool.tool.timeout_s if tool else state.limits["model_timeout_s"]
@@ -334,7 +370,7 @@ class Dispatcher:
                         items = await call_once(tool.tool.invoke(tool.params))
                         receipt = Receipt(ticket, items=items)
                     else:
-                        reply = await call_once(self.host.provider.generate(request))
+                        reply = await call_once(provider.generate(request))
                         receipt = Receipt(ticket, reply=reply)
                 outcome = self._inspect(state, ticket, receipt)
                 if outcome.usage:

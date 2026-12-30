@@ -345,6 +345,7 @@ class CodexCLI:
     """Account and binary are selected by the operator, never by the study plan."""
 
     name = "codex-cli-v1"
+    extra_disabled: tuple[str, ...] = ()
     slot_limit = 12  # All new invocations share a single operator-controlled archive.
 
     def __init__(
@@ -427,7 +428,7 @@ class CodexCLI:
                 "outcome": "reserved",
                 "operation": request.name,
                 "policy": _POLICY,
-                "disabled_features_requested": _DISABLED,
+                "disabled_features_requested": _DISABLED + self.extra_disabled,
                 "adapter": self.name,
                 "schema": request.schema,
                 "stdin": stdin,
@@ -443,6 +444,8 @@ class CodexCLI:
             preserve(schema_file, request.schema)
             cwd = private_dir(base / "empty")
             argv = _arguments(self.executable, self.model, schema_file)
+            for feature in self.extra_disabled:
+                argv[-1:-1] = ["--disable", feature]
             out, err = await _invoke(argv, cwd, stdin.encode(), diagnostic)
         if diagnostic["exit_code"] != 0:
             _events(out, diagnostic)

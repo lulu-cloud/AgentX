@@ -23,6 +23,7 @@ from agentx.runtime.resources import (
     configured,
 )
 from agentx.runtime.review import proposal
+from agentx.runtime.routing import RoleProviders
 from agentx.runtime.store import MAX_BYTES, InvalidCheckpoint, RunStore
 from agentx.runtime.transitions import prepare_tool
 from agentx.runtime.work_state import definition
@@ -80,7 +81,7 @@ class ReliableRuntime:
 
     def __init__(
         self,
-        provider: Provider,
+        provider: Provider | RoleProviders,
         tools: tuple[Tool, ...],
         *,
         store: RunStore,
@@ -143,6 +144,7 @@ class ReliableRuntime:
                 run_id=run_id,
                 binding=binding,
                 adapter=self._host.adapter(),
+                routes=self._host.destinations(),
                 limits=asdict(limits),
                 tasks=steps,
                 created_us=now,
@@ -291,8 +293,7 @@ class ReliableRuntime:
         if type(call_id) is not int or not any(c.call_id == call_id for c in state.calls):
             raise ValueError("unknown call")
         call = state.invocation(call_id)
-        if state.adapter != self._host.adapter():
-            raise PermissionError("different receipt adapter")
+        self._host.check_adapter(state)
         if not call.owed or (state.active and call.metered_us and call.receipt_digest):
             return False
         changed = await self._dispatch.meter(state, call)

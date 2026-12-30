@@ -8,6 +8,10 @@ AgentX 是独立的智能体平台，首个应用是股票研究。它要能接�
 
 第五轮在 Phase 2 中增加[邻段、有限补读和历史证据选择](docs/READING.md)。[第五轮工程评审](docs/reviews/round-05.md)区分已提交结果、离线重验和仍保留的失败。运行 `uv run --locked --offline python tests/reading_walkthrough.py` 可以看到四段输入如何只产生一条证据。合成演示不会调用真实服务。
 
+## 第十三轮 · 同一个草稿换一位审查者
+
+[静态角色路由](docs/adr/0016-role-providers.md)固定每个角色的提供方，让执行、局部审查、全局审查和停滞处理沿用同一份运行预算。参阅[接入与受限传输](docs/CRITIC.md)。默认演示和 CI 不启动外部模型，也不需要真实实验档案。
+
 ## 第十二轮 · 如何判断引用能否支持结论
 
 [Phase 6 分层审查](docs/CRITIC.md)让固定计划里的任务提交有引用的主张。局部审查可建议补读或改写，汇总审查独立核对原始目标。资料不足和全局未通过的结果都能追查。参阅 [ADR 0015](docs/adr/0015-critic.md) 与[合成研究闭环](scripts/critic_lab/)。普通演示与 CI 只用替身，不读取真实模型配置。[工程复审和实测限制](docs/reviews/round-12.md)记录了一个风险，审查模型也可能要求把正确公式改错。

@@ -15,6 +15,7 @@ from agentx.runtime.critic import ReviewPolicy
 from agentx.runtime.lifecycle import Run
 from agentx.runtime.review import join, validate_plan, validate_result
 from agentx.runtime.review_prompt import CANDIDATE, DRAFT_GUIDE, REVIEW, REVIEW_GUIDE
+from agentx.runtime.routing import RoleProviders
 from agentx.runtime.settlement import items_of
 from agentx.runtime.work_state import definition, load_work
 
@@ -53,7 +54,7 @@ def _static(plan: dict) -> Task:
 class Binding:
     def __init__(
         self,
-        provider: Provider,
+        provider: Provider | RoleProviders,
         tools: tuple[Tool, ...],
         scope: str,
         operator: str,
@@ -62,8 +63,11 @@ class Binding:
         resolve: Resolver | None,
         obs: Observability,
     ):
-        for value in (scope, operator, revision, provider.name, provider.model):
+        for value in (scope, operator, revision):
             _text(value)
+        if not isinstance(provider, RoleProviders):
+            _text(provider.name)
+            _text(provider.model)
         if type(tools) is not tuple or any(type(t) is not Tool for t in tools):
             raise ValueError("invalid registry")
         self.tools = {t.name: t for t in tools}
@@ -74,8 +78,25 @@ class Binding:
         self.operator = operator
         self.authorize, self.resolve, self.obs = authorize, resolve, obs
 
+    def destinations(self):
+        return self.provider.destinations() if isinstance(self.provider, RoleProviders) else {}
+
+    def _identity(self):
+        if isinstance(self.provider, RoleProviders):
+            routes = {role: d.model_dump() for role, d in self.destinations().items()}
+            return ["role/1", self.provider.revision, routes]
+        return [self.provider.name, self.provider.model]
+
     def adapter(self):
-        return fingerprint([self.revision, self.provider.name, self.provider.model])
+        identity = [self.revision, *self._identity()]
+        if isinstance(self.provider, RoleProviders):
+            # A fresh lookup may not cross the original data-sharing generation.
+            identity.extend((self.scope, self.authorized()))
+        return fingerprint(identity)
+
+    def check_adapter(self, state: Checkpoint):
+        if state.adapter != self.adapter() or state.routes != self.destinations():
+            raise PermissionError("different receipt adapter")
 
     def authorized(self):
         try:
@@ -135,8 +156,7 @@ class Binding:
                 self.scope,
                 self.revision,
                 self.authorized(),
-                self.provider.name,
-                self.provider.model,
+                *self._identity(),
                 _INSTRUCTIONS,
                 action_schema(),
                 asdict(limits),
@@ -153,6 +173,7 @@ class Binding:
 
     def restore(self, state: Checkpoint):
         try:
+            self.check_adapter(state)
             tasks = (
                 self.resolve(state.run_id)
                 if self.resolve is not None
@@ -207,7 +228,8 @@ class Binding:
         def stamp():
             return (
                 self.authorized(),
-                self.adapter(),
+                self.revision,
+                self._identity(),
                 tuple(
                     (tool.version, grant(tool, task))
                     for task in plan

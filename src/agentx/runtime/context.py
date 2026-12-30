@@ -1,5 +1,6 @@
 """One rebuild per turn. Only optional, independently re-readable detail can be dropped."""
 
+from collections.abc import Callable
 from dataclasses import asdict
 from time import monotonic
 
@@ -184,6 +185,7 @@ class WorkingMemory:
         *,
         review: dict | None = None,
         deciding: bool = False,
+        check_share: Callable[[Request], None] | None = None,
     ) -> tuple[Request, dict, dict[str, str]]:
         visible = {}
         specs = []
@@ -246,6 +248,8 @@ class WorkingMemory:
             for _ in range(8):
                 run.check()
                 req = payload()
+                if check_share is not None:
+                    check_share(req)
                 size = len(encode([req.instructions, req.data, req.schema]).encode())
                 if measure is not None:
                     try:
