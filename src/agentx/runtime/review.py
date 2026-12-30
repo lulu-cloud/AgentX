@@ -3,6 +3,7 @@
 from dataclasses import replace
 
 from agentx.llm import decode, fingerprint
+from agentx.runtime import outputs
 from agentx.runtime.assessment import Round, pending
 from agentx.runtime.checkpoint import OPEN
 from agentx.runtime.context import _combine
@@ -12,12 +13,23 @@ from agentx.runtime.work_state import dump_work, load_work
 
 
 def validate_plan(tasks, tools):
+    index = {t.key: t for t in tasks}
     for task in tasks:
         policy = task.review
         if not policy:
             continue
         if any(not tools[k].read_only for k in task.tools):
             raise ValueError("reviewed investigations must be read only")
+        for key in task.receives:
+            source = index.get(key)
+            if (
+                source is None
+                or not source.review
+                or source.review.level != "step"
+                or source.scope != task.scope
+                or source.review.objective != policy.objective
+            ):
+                raise ValueError("result inputs require a matching reviewed step")
         if policy.level == "global":
             # The application's explicit join. Never import another run or expand
             # capabilities. An isolated global check can audit a supplied dossier.
@@ -27,6 +39,7 @@ def validate_plan(tasks, tools):
                 or task.recall
                 or not task.verify
                 or set(task.depends_on) != {t.key for t in others}
+                or (task.receives and set(task.receives) != set(task.depends_on))
                 or any(
                     not t.review
                     or t.review.level != "step"
@@ -39,10 +52,12 @@ def validate_plan(tasks, tools):
 
 
 def join(state, tasks, tools):
-    """Derive the global task's materials afresh. No derived evidence table or cache."""
+    """Rebuild explicit edges first. Preserve the original fixed Global protocol."""
+    if any(task.receives for task in tasks.values()):
+        outputs.derive(state, tasks, tools, ensure_current)
     for t in state.tasks:
         task = tasks[t.task_id]
-        if not task.review or task.review.level != "global":
+        if task.receives or not task.review or task.review.level != "global":
             continue
         deps = [x for x in state.tasks if x.plan["key"] in task.depends_on]
         if any(x.status in OPEN for x in deps):
@@ -80,6 +95,25 @@ def _activity(state, t, step):
 def steps(state, t):
     if t.plan["review"]["level"] != "global":
         return []
+    if t.plan.get("receives"):
+        # A failed or insufficient task contributes its status, never its drafts.
+        index = {x.plan["key"]: x for x in state.tasks}
+        rows = []
+        for key in t.plan["receives"]:
+            x = index[key]
+            row = dict(
+                key=key,
+                status=x.status,
+                criteria=x.plan["review"]["criteria"],
+                draft=None,
+                **_activity(state, t, x),
+            )
+            if x.status == "completed":
+                result = outputs.projected(state, x, aggregate=True)
+                row["draft"] = {"claims": result.pop("claims")}
+                row.update(result)
+            rows.append(row)
+        return rows
     return [
         dict(
             key=x.plan["key"],
@@ -108,7 +142,9 @@ def memory_only(state, t, work):
         if r["name"] in work.task.review.context_tools
         for ref in r["refs"]
     )
-    if work.task.review.level == "global":
+    if work.task.receives:
+        refs.update(outputs.guidance(state, t))
+    elif work.task.review.level == "global":
         for x in state.tasks:
             if x.answer and x.plan["key"] in work.task.depends_on:
                 refs.update(r["ref"] for r in x.work["passive"])
@@ -236,7 +272,10 @@ def checks(state, t, work, draft, complete):
 
 
 def _sources(state, t, work, previous):
-    return fingerprint([dump_work(work), steps(state, t), [r.model_dump() for r in previous]])
+    parents = steps(state, t)
+    if work.task.receives and work.task.review.level == "step":
+        parents = outputs.inputs(state, t)
+    return fingerprint([dump_work(work), parents, [r.model_dump() for r in previous]])
 
 
 def _material(work):
@@ -365,6 +404,11 @@ def projection(state, t, work):
         required_tools=list(policy.required_tools),
         required_support=None if policy.support is None else list(policy.support),
         steps=steps(state, t),
+        **(
+            {"inputs": outputs.inputs(state, t)}
+            if work.task.receives and policy.level == "step"
+            else {}
+        ),
         candidate=last.draft.model_dump() if last and last.draft else None,
         complete=last.complete if last and last.draft else None,
         version=last.version if last else 0,

@@ -1,5 +1,7 @@
 # 同一用户可以开几个对话
 
+[Phase 7A 初始规划](PLANNING.md)允许同步工厂在空任务元组上返回 `Plan(..., planning=...)`。`get_plan(sid, rid)` 是重新验权的内容查询。路由、澄清、审批和执行都发生在同一个 Run 内，只有 `drive` 推进模型调用。
+
 Phase 6 增加受控的 `get_reviews` 和 `get_proposal`。历史中的局部答案不能直接用作全局更新提案。见[固定计划审查](CRITIC.md)。
 
 每个窗口有自己的普通消息队列。一次业务请求对应一个 Run，Run 下是 Task、Attempt 和每笔模型或工具调用。[架构取舍](adr/0014-sessions.md)及[可靠执行](RECOVERY.md)解释了各自的事务范围。

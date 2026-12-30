@@ -12,7 +12,8 @@ from agentx.codex_cli import CodexCLI
 from agentx.llm import ModelError, Request, decode, encode, fingerprint
 from agentx.runtime.contracts import parse_action
 from agentx.runtime.critic import Draft, Verdict, candidate_action, decision_action
-from agentx.runtime_adapters import RuntimeCodex, _review_schema, _root
+from agentx.runtime.planning.contracts import OUTPUTS
+from agentx.runtime_adapters import RuntimeCodex, _planning_schema, _review_schema, _root
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,7 +128,10 @@ arguments 仍为 JSON 对象编码成的字符串。未用的数组填 []，未�
 def wire_request(request: Request) -> Request:
     data = decode(request.data)
     tools = data["tools"]
-    if request.name == "runtime_review" and not tools:
+    if request.name in OUTPUTS:
+        schema = _strict(_planning_schema(request, data))
+        extra = "\n直接按给定结构返回一个 JSON 对象。不得调用任何工具或增加外层字段。"
+    elif request.name == "runtime_review" and not tools:
         schema = _strict(_review_schema(Verdict, data))
         extra = _REVIEW
     elif request.name == "runtime_candidate":
@@ -169,6 +173,10 @@ def wire_request(request: Request) -> Request:
 
 
 def translate(request: Request, text: str):
+    if request.name in OUTPUTS:
+        # Planning responses have no Action envelope. Preserve the exact receipt
+        # even when its JSON is invalid so repair remains a metered host decision.
+        return text
     value = decode(text)
     if request.name == "runtime_review":
         verdict = Verdict.model_validate(value)
@@ -200,7 +208,7 @@ def translate(request: Request, text: str):
 
 
 class StructuredCodex(CodexCLI):
-    """One typed candidate or verdict per restricted exec. A CLI answer is never a tool."""
+    """One typed proposal per restricted exec. A CLI answer is never a tool."""
 
     name = "structured-codex-v1"
     requires_subscription_route = True
@@ -251,7 +259,8 @@ class StructuredCodex(CodexCLI):
             if reply.model is not None and reply.model != self.model:
                 diagnostic["failure"] = "model_mismatch"
                 raise ModelError("response")
-            return replace(reply, text=encode(translate(request, reply.text)))
+            value = translate(request, reply.text)
+            return replace(reply, text=value if type(value) is str else encode(value))
         except (TypeError, ValueError, KeyError, RecursionError, OverflowError):
             diagnostic["failure"] = "invalid_parameters"
             raise ModelError("response") from None

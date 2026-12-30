@@ -9,8 +9,9 @@ from agentx.llm import Reply, fingerprint
 from agentx.runtime.assessment import Round, consistent
 from agentx.runtime.budget import Exhausted, Ledger
 from agentx.runtime.contracts import Call, Limits
+from agentx.runtime.planning.records import Journal
 from agentx.runtime.receipts import Ticket
-from agentx.runtime.routing import Destination, Role
+from agentx.runtime.routing import PLANNING_ROLES, Destination, Role
 from agentx.runtime.store import InvalidCheckpoint
 
 type Stop = Literal[
@@ -168,7 +169,7 @@ class TaskState(_Data):
 
 
 class Checkpoint(_Data):
-    format_version: Literal["agentx.run/1"]
+    format_version: Literal["agentx.run/1", "agentx.run/2"]
     scope: str
     run_id: PositiveInt
     binding: str
@@ -190,6 +191,8 @@ class Checkpoint(_Data):
     unsettled: bool = False
     frozen: bool = False
     tasks: list[TaskState]
+    planning: Journal | None = Field(default=None, exclude_if=lambda v: v is None, repr=False)
+    retired: TaskState | None = Field(default=None, exclude_if=lambda v: v is None, repr=False)
     calls: list[Invocation] = Field(default_factory=list)
     humans: list[Interaction] = Field(default_factory=list)
 
@@ -197,7 +200,14 @@ class Checkpoint(_Data):
         self.sequence += 1
         return self.sequence
 
+    @property
+    def authority(self):
+        """Keep old tickets stable. Bind execution tickets to the accepted V1."""
+        return self.planning.approval.digest if self.retired else self.binding
+
     def task(self, task_id: int) -> TaskState:
+        if self.retired and task_id == self.retired.task_id:
+            return self.retired
         return next(t for t in self.tasks if t.task_id == task_id)
 
     def invocation(self, call_id: int) -> Invocation:
@@ -221,6 +231,7 @@ class Checkpoint(_Data):
             [
                 self.scope,
                 self.run_id,
+                *([self.authority] if self.retired else []),
                 task.task_id,
                 task.attempt_id,
                 task.iteration + int(index is None),
@@ -304,6 +315,8 @@ class Checkpoint(_Data):
             **self.model_dump(
                 exclude={
                     "tasks",
+                    "planning",
+                    "retired",
                     "calls",
                     "humans",
                     "binding",
@@ -313,6 +326,7 @@ class Checkpoint(_Data):
                     "routes",
                 }
             ),
+            **({"planning": self.planning.status()} if self.planning else {}),
             "tasks": [
                 t.model_dump(
                     exclude={
@@ -419,7 +433,21 @@ class Checkpoint(_Data):
         limits = ledger.limits
         if (
             not self.tasks
-            or (self.routes and set(self.routes) != set(get_args(Role)))
+            or (self.format_version == "agentx.run/2") != bool(self.planning)
+            or (self.planning is None and self.retired is not None)
+            or (
+                self.planning
+                and (
+                    set(self.routes) != set(get_args(Role))
+                    or not self.planning.consistent(self)
+                )
+            )
+            or (
+                not self.planning
+                and self.routes
+                and set(self.routes)
+                not in (set(get_args(Role)), set(get_args(Role)) - PLANNING_ROLES)
+            )
             or self.limits != asdict(limits)
             or self.deadline_us != self.created_us + micros(limits.timeout_s)
             or self.active != (self.status in OPEN)
@@ -440,7 +468,8 @@ class Checkpoint(_Data):
             )
         ):
             return False
-        ids = [i for t in self.tasks for i in (t.task_id, t.attempt_id)]
+        steps = [*self.tasks, self.retired] if self.retired else self.tasks
+        ids = [i for t in steps for i in (t.task_id, t.attempt_id)]
         ids.extend(c.call_id for c in self.calls)
         if len({q.request_id for q in self.humans}) != len(self.humans):
             return False
@@ -455,6 +484,8 @@ class Checkpoint(_Data):
                     if c.review_target
                     else "executor"
                 )
+                if self.planning and c.task_id == 1:
+                    role = c.role  # independently derived by Journal.consistent
                 if not role or c.role != role or c.name != self.routes[role].name:
                     return False
                 if self.routes[role].subscription:
@@ -525,7 +556,7 @@ class Checkpoint(_Data):
                 or (q.consumed_us and not q.responded_us <= q.consumed_us < q.expires_us)
             ):
                 return False
-        for t in self.tasks:
+        for t in steps:
             if (
                 not consistent(self, t)
                 or (t.status in OPEN) == bool(t.ended_us)

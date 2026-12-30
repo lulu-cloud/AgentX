@@ -7,7 +7,7 @@ from typing import Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
 from agentx.llm import Provider, encode, fingerprint
-from agentx.runtime import Limits, RoleProviders, Task, Tool
+from agentx.runtime import Limits, Planning, RoleProviders, Task, Tool
 from agentx.runtime.checkpoint import OPEN, Phase
 from agentx.runtime.receipts import Lookup
 from agentx.runtime.store import InvalidCheckpoint, RunStore
@@ -107,6 +107,7 @@ class Plan:
     tasks: tuple[Task, ...]
     limits: Limits = Limits()
     lookup: Lookup | None = field(default=None, repr=False)
+    planning: Planning | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

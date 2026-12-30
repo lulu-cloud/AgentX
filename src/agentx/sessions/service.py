@@ -215,6 +215,30 @@ class Sessions:
         if type(plan) is not Plan or type(plan.tasks) is not tuple:
             raise ValueError("invalid turn plan")
         tasks = tuple(ctx.bind(t) for t in plan.tasks)
+        planning = plan.planning
+        if planning is not None:
+            base = planning.context
+            if tasks or base.objective != ctx.message:
+                raise ValueError("use the original request without a host graph")
+            # Trusted factories supply pinned capabilities and sources. Conversation
+            # identity, constraints and prior questions come from the ordered row.
+            if (
+                (base.topic and base.topic != ctx.subject)
+                or (base.constraints and base.constraints != ctx.constraints)
+                or base.history
+            ):
+                raise ValueError("conversation context is session-owned")
+            planning = replace(
+                planning,
+                context=replace(
+                    base,
+                    topic=ctx.subject,
+                    constraints=ctx.constraints,
+                    history=tuple(
+                        encode(dict(question=q, status=status)) for q, status in ctx.previous
+                    ),
+                ),
+            )
 
         def launch(current, now):
             head = current.head
@@ -239,7 +263,8 @@ class Sessions:
             operator=self._user,
             revision=self._revision,
             authorize=lambda: self._check(state.grant),
-            resolve=lambda rid: tasks if rid == m.run_id else (),
+            resolve=None if planning else (lambda rid: tasks if rid == m.run_id else ()),
+            planning=planning,
             lookup=plan.lookup,
             obs=self._obs,
             resources=self._resources,
@@ -359,6 +384,12 @@ class Sessions:
             rows.append(Exchange(run, m.message, subject, candidates))
         self._check(state.grant)
         return tuple(rows)
+
+    async def get_plan(self, session_id: int, run_id: int) -> dict | None:
+        state, _, rt = await self._locate(session_id, run_id)
+        journal = await rt.get_plan(run_id) if rt else None
+        self._check(state.grant)
+        return journal
 
     async def get_reviews(self, session_id: int, run_id: int) -> tuple[dict, ...]:
         state, _, rt = await self._locate(session_id, run_id)

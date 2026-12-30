@@ -13,6 +13,7 @@ from agentx.runtime.budget import Exhausted
 from agentx.runtime.checkpoint import Busy, Checkpoint, Invocation, TaskState
 from agentx.runtime.contracts import Action, RetryableToolError, Task
 from agentx.runtime.lifecycle import call_once
+from agentx.runtime.planning import flow
 from agentx.runtime.receipts import Lookup, Receipt, Ticket, _ticket
 from agentx.runtime.resources import Resources, WaitGroup
 from agentx.runtime.review import projection
@@ -77,6 +78,7 @@ class Dispatcher:
 
             await edit(rid, start, epoch)
             return
+        control = state.planning and state.retired is None
         if t.current:
             call = state.invocation(t.current)
             if call.stage == "unknown":
@@ -88,6 +90,9 @@ class Dispatcher:
                 return
             if call.stage != "received":
                 raise InvalidCheckpoint("unexpected dispatch state")
+            if control:
+                await edit(rid, lambda s, n: flow.apply(s, self.host, n), epoch)
+                return
             batch = []
             if call.kind == "model" and not call.error:
                 action = Action.model_validate(call.result["action"])
@@ -103,6 +108,9 @@ class Dispatcher:
                 apply_result(s, s.task(tid), work, self.host.tools, n, batch)
 
             await edit(rid, apply, epoch)
+            return
+        if control and t.question:
+            await edit(rid, lambda s, n: flow.consume(s, self.host, n), epoch)
             return
         if t.question and state.interaction(t.question).approved is not True:
 
@@ -149,7 +157,9 @@ class Dispatcher:
             if isinstance(provider, RoleProviders):
                 if not valid():
                     raise PermissionError("stale grant")
-                role = review.level if review else "executor"
+                role = (
+                    state.planning.phase if control else review.level if review else "executor"
+                )
                 routes = provider
 
                 def share(req):
@@ -163,15 +173,19 @@ class Dispatcher:
 
                 provider = routes.select(role).provider
             with run.obs.span("runtime.context"):
-                request, _, visible = work.request(
-                    run,
-                    step,
-                    {key: self.host.tools[key] for key in task.tools},
-                    provider,
-                    review=projection(state, t, work) if task.review else None,
-                    deciding=bool(review),
-                    check_share=share,
-                )
+                if control:
+                    request = flow.request(state, self.host, run, provider, share)
+                    visible = {}
+                else:
+                    request, _, visible = work.request(
+                        run,
+                        step,
+                        {key: self.host.tools[key] for key in task.tools},
+                        provider,
+                        review=projection(state, t, work) if task.review else None,
+                        deciding=bool(review),
+                        check_share=share,
+                    )
             await self._send(
                 edit,
                 state,
@@ -222,7 +236,7 @@ class Dispatcher:
         kind = "tool" if tool else "model"
         if role:
             # Bind the ordinary receipt ticket to this exact role map and grant.
-            key = fingerprint([state.binding, role, key])
+            key = fingerprint([state.authority, role, key])
             share(request)
 
         def reserve(s: Checkpoint, n: int):
@@ -314,13 +328,24 @@ class Dispatcher:
             # Check cancellation on both sides of potentially slow source I/O.
             # The host generation covers changes during the final DB wait.
             await edit(rid, confirm, epoch)
+            if work.task.receives or state.retired:
+                # The downstream view is a projection. Recheck the originals too.
+                try:
+                    async with asyncio.timeout(run.deadline - monotonic()):
+                        await self.host.verify_all(state)
+                except TimeoutError:
+                    raise Exhausted("time") from None
+                except InvalidCheckpoint:
+                    raise
+                except Exception:
+                    raise PermissionError("expired sources") from None
             await self._verify(run, work)
         before = monotonic()
         window = await edit(rid, confirm, epoch)
         ready = self._current(state, t, ready)
         if role:
             share(request)
-            if fingerprint([state.binding, role, fingerprint(asdict(request))]) != key:
+            if fingerprint([state.authority, role, fingerprint(asdict(request))]) != key:
                 raise PermissionError("changed request")
         run.check()
         if monotonic() - before >= window:
@@ -348,8 +373,17 @@ class Dispatcher:
             prior = next((c for c in state.calls if c.call_id == ticket.call_id), None)
             review = pending(t)
             deciding = bool(prior.review_target if prior else review)
+            planning = bool(state.planning and ticket.task_id == 1)
             if state.routes and ticket.kind == "model":
-                role = prior.role if prior else review.level if review else "executor"
+                role = (
+                    prior.role
+                    if prior
+                    else state.planning.phase
+                    if planning
+                    else review.level
+                    if review
+                    else "executor"
+                )
                 dest = state.routes[role]
                 if dest.name != ticket.name:
                     return Outcome(None, None)
@@ -361,6 +395,7 @@ class Dispatcher:
                 ticket,
                 receipt,
                 reviewed=bool(t.plan.get("review")),
+                planning=planning,
                 deciding=deciding,
                 model=model,
                 allow_unreported=allow,

@@ -14,6 +14,10 @@ from agentx.runtime.budget import Exhausted
 from agentx.runtime.checkpoint import OPEN, Busy, Checkpoint, TaskState, micros
 from agentx.runtime.contracts import Limits, Task, Tool, _number, _text
 from agentx.runtime.dispatch import Dispatcher
+from agentx.runtime.outputs import lineage
+from agentx.runtime.planning.compiler import Planning
+from agentx.runtime.planning.flow import check_balance
+from agentx.runtime.planning.records import Journal
 from agentx.runtime.receipts import Lookup
 from agentx.runtime.resources import (
     QueueCancelled,
@@ -90,6 +94,7 @@ class ReliableRuntime:
         revision: str,
         authorize: Authority,
         resolve: Resolver | None = None,
+        planning: Planning | None = None,
         lookup: Lookup | None = None,
         obs: Observability | None = None,
         max_runs: int | None = None,
@@ -115,6 +120,7 @@ class ReliableRuntime:
             authorize,
             resolve,
             obs if obs is not None else Observability(),
+            planning,
         )
         self._scope, self._store = self._host.scope, store
         self._lease, self._review = micros(lease_s), micros(reconcile_s)
@@ -125,6 +131,11 @@ class ReliableRuntime:
     async def submit(
         self, tasks: tuple[Task, ...], *, limits: Limits = _DEFAULTS, run_id: int | None = None
     ) -> int:
+        planning = self._host.planning
+        if planning:
+            if type(tasks) is not tuple or tasks:
+                raise ValueError("initial planning cannot accept a prebuilt graph")
+            tasks = (planning.controller(),)
         binding, valid = await self._host.preflight(tasks, limits)
         if run_id is None:
             run_id = secrets.randbits(63) or 1
@@ -139,7 +150,15 @@ class ReliableRuntime:
             if not valid():
                 raise PermissionError("stale grant")
             raw = Checkpoint(
-                format_version="agentx.run/1",
+                format_version="agentx.run/2" if planning else "agentx.run/1",
+                planning=Journal(
+                    identity=planning.identity(),
+                    needs_approval=planning.require_approval,
+                    route_only=planning.route_only,
+                    max_repairs=planning.max_repairs,
+                )
+                if planning
+                else None,
                 scope=self._scope,
                 run_id=run_id,
                 binding=binding,
@@ -186,6 +205,10 @@ class ReliableRuntime:
                 raise PermissionError("stale grant")
             result = action(state, now)
             out = state.model_dump(mode="json")
+            if raw.get("retired") and (
+                out.get("planning") != raw["planning"] or out.get("retired") != raw["retired"]
+            ):
+                raise InvalidCheckpoint("approved version is immutable")
             # Protect capacity for terminal flags and late metering. Do not discard
             # trustworthy usage if the just-received material would overflow the row.
             if state.active and len(encode(out).encode()) > MAX_BYTES - 65536:
@@ -239,6 +262,21 @@ class ReliableRuntime:
             )
             for t in state.tasks
         )
+
+    async def get_plan(self, run_id: int):
+        """Authorized journal and lineage for one run. Status alone reveals neither."""
+        state, _ = await self._control_read(run_id)
+        if not state.planning:
+            return None
+        tasks = await self._host.verify_all(state)
+        ctx = self._host.planning.with_answers(state.humans)
+        plan = dict(
+            **state.planning.model_dump(mode="json"),
+            context=ctx.snapshot(),
+            lineage=lineage(state, tasks, self._host.tools) if state.retired else [],
+        )
+        self._host.restore(state)
+        return plan
 
     async def get_reviews(self, run_id: int):
         """Authorized review snapshots, including gaps. Never a domain commit token."""
@@ -350,9 +388,13 @@ class ReliableRuntime:
             if type(approved) is not bool or answer is not None:
                 raise ValueError("decision required")
             step = state.task(q.task_id)
-            ready = prepare_tool(tasks[q.task_id], self._host.tools, step)
-            if ready.key != q.fingerprint or ready.arguments != q.arguments:
-                raise PermissionError("stale approval")
+            if state.planning and step.task_id == 1:
+                if approved:
+                    check_balance(state)
+            else:
+                ready = prepare_tool(tasks[q.task_id], self._host.tools, step)
+                if ready.key != q.fingerprint or ready.arguments != q.arguments:
+                    raise PermissionError("stale approval")
         else:
             if approved is not None:
                 raise ValueError("clarification required")
@@ -371,6 +413,8 @@ class ReliableRuntime:
                 or at >= asked.expires_us
             ):
                 raise ValueError("not pending")
+            if current.planning and asked.task_id == 1 and approved:
+                check_balance(current)
             asked.status = "answered"
             asked.responded_us, asked.responded_by = at, self._host.operator
             asked.approved, asked.answer = approved, answer
@@ -516,6 +560,8 @@ class ReliableRuntime:
                 if await self._edit(rid, lambda s, n: _park_or_finish(s, n, checked), epoch):
                     return
                 continue
+            if state.planning:
+                ready = ready[: self._host.planning.context.max_parallel]
             results = await asyncio.gather(
                 *(
                     self._advance(state, t, tasks[t.task_id], checked, deadline, group)
@@ -570,7 +616,7 @@ class ReliableRuntime:
 
                 await self._edit(rid, stop, epoch)
 
-            if not (task.review and task.review.level == "global") and any(
+            if (state.planning or not (task.review and task.review.level == "global")) and any(
                 t.plan["key"] in task.depends_on and t.status != "completed"
                 for t in state.tasks
             ):

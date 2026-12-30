@@ -1,13 +1,13 @@
 """Versioned JSON projection for one attempt. No adapters, prompts or live run objects."""
 
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from agentx.llm import fingerprint
 from agentx.runtime.context import WorkingMemory
-from agentx.runtime.contracts import Item, Task, Tool, _text
+from agentx.runtime.contracts import Item, Task, Tool, Verify, _text
 from agentx.runtime.store import InvalidCheckpoint
 
 
@@ -54,6 +54,7 @@ class _Exchange(_Object):
 class _State(_Object):
     version: Literal["work.v1"]
     binding: str
+    input_results: dict[str, str] = Field(default_factory=dict, exclude_if=lambda x: not x)
     additions: list[dict[str, str]]
     expanded: dict[str, str]
     records: list[_Link]
@@ -84,6 +85,27 @@ class _State(_Object):
     ]
 
 
+@dataclass(frozen=True, slots=True)
+class BoundInputs:
+    """Run-local verifier. Persist only the result IDs, never the source bodies."""
+
+    results: dict[str, str]
+    details: dict[str, str] = field(repr=False)
+    verify: Verify = field(repr=False)
+
+    async def __call__(self, rows: tuple[Item, ...]) -> bool:
+        # Summary and version are checked by _combine. A later authorized read
+        # of an omitted detail must still match the original if one existed.
+        if any(
+            item.detail
+            and item.ref in self.details
+            and fingerprint(item.detail) != self.details[item.ref]
+            for item in rows
+        ):
+            return False
+        return await self.verify(rows)
+
+
 def definition(task: Task) -> dict:
     """The same task identity binds the run plan and its local working memory."""
     return dict(
@@ -93,6 +115,7 @@ def definition(task: Task) -> dict:
         tools=list(task.tools),
         permissions=list(task.permissions),
         depends_on=list(task.depends_on),
+        **({"receives": list(task.receives)} if task.receives else {}),
         require_refs=task.require_refs,
         initial=[asdict(i) for i in task.initial],
         verify=task.verify is not None,
@@ -108,6 +131,11 @@ def _links(index: dict[str, Item]) -> list[dict]:
 
 def dump_work(work: WorkingMemory) -> dict:
     """Initial items stay in the plan. Active and passive hits share a single row."""
+    inputs = {}
+    if work.task.receives:
+        if not isinstance(work.task.verify, BoundInputs):
+            raise InvalidCheckpoint("missing verified input bindings")
+        inputs = work.task.verify.results
     initial = {item.ref: item for item in work.task.initial}
     items = work.items()
     additions = [asdict(row) for ref, row in items.items() if ref not in initial]
@@ -119,6 +147,7 @@ def dump_work(work: WorkingMemory) -> dict:
     return _State(
         version="work.v1",
         binding=fingerprint(definition(work.task)),
+        input_results=inputs,
         additions=additions,
         expanded=expanded,
         records=_links(work.records),

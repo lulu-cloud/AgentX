@@ -6,6 +6,7 @@ from agentx.llm import Reply, decode, encode, fingerprint
 from agentx.runtime.checkpoint import Checkpoint, Invocation
 from agentx.runtime.contracts import Item, Policy, Tool, checked_items, parse_action
 from agentx.runtime.critic import Draft, Verdict, candidate_action, decision_action
+from agentx.runtime.planning.contracts import MAX_BYTES
 from agentx.runtime.receipts import Receipt, Ticket
 
 
@@ -43,6 +44,7 @@ def inspect_receipt(
     tool: Tool | None,
     reviewed: bool = False,
     deciding: bool = False,
+    planning: bool = False,
 ) -> Outcome:
     """Invalid attestations prove nothing. A malformed *known reply* is a failure."""
     absent = Outcome(None, None)
@@ -84,6 +86,12 @@ def inspect_receipt(
             reason = reply.status if reply.status in ("incomplete", "refusal") else "response"
             return Outcome(usage, {"error": reason})
         try:
+            if planning:
+                # Retain a known bounded body, even if the JSON is malformed.
+                # Validation/repair is a separate, once-only committed transition.
+                if type(reply.text) is not str or len(reply.text.encode()) > MAX_BYTES:
+                    raise ValueError("invalid planning response")
+                return Outcome(usage, {"text": reply.text})
             action = parse_action(reply.text)
             row = action.model_dump(mode="json")
             if deciding:

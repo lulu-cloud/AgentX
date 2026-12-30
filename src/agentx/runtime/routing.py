@@ -9,7 +9,8 @@ from pydantic import BaseModel, ConfigDict
 from agentx.llm import Provider, Request
 from agentx.runtime.contracts import Limits, _text
 
-Role = Literal["executor", "step", "global", "stalled"]
+Role = Literal["executor", "step", "global", "stalled", "router", "planner"]
+PLANNING_ROLES = frozenset({"router", "planner"})
 type Sharing = Callable[[Role, str, str, Request], bool]
 
 
@@ -67,28 +68,37 @@ class RoleProviders:
     stalled: Route
     revision: str
     share: Sharing = field(repr=False)
+    router: Route | None = None
+    planner: Route | None = None
 
     def __post_init__(self):
         _text(self.revision)
         if not callable(self.share):
             raise ValueError("missing sharing policy")
+        if (self.router is None) != (self.planner is None):
+            raise ValueError("configure both planning roles")
         self.destinations()
 
     def select(self, role: Role) -> Route:
-        return {
+        route = {
+            "router": self.router,
+            "planner": self.planner,
             "executor": self.executor,
             "step": self.step,
             "global": self.global_,
             "stalled": self.stalled,
         }[role]
+        if type(route) is not Route:
+            raise ValueError("invalid role configuration")
+        return route
 
     def destinations(self) -> dict[Role, Destination]:
         result = {}
         billing = {}
         for role in get_args(Role):
+            if role in PLANNING_ROLES and self.router is None:
+                continue
             route = self.select(role)
-            if type(route) is not Route:
-                raise ValueError("invalid role configuration")
             d = route.destination()
             if billing.setdefault((d.name, d.model), d.subscription) != d.subscription:
                 raise ValueError("conflicting billing policy")

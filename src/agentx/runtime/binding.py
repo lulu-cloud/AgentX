@@ -13,6 +13,9 @@ from agentx.runtime.context import _INSTRUCTIONS, WorkingMemory, _combine, grant
 from agentx.runtime.contracts import Item, Limits, Task, Tool, _text, action_schema
 from agentx.runtime.critic import ReviewPolicy
 from agentx.runtime.lifecycle import Run
+from agentx.runtime.outputs import ordered
+from agentx.runtime.planning import flow
+from agentx.runtime.planning.compiler import Planning
 from agentx.runtime.review import join, validate_plan, validate_result
 from agentx.runtime.review_prompt import CANDIDATE, DRAFT_GUIDE, REVIEW, REVIEW_GUIDE
 from agentx.runtime.routing import RoleProviders, check_billing
@@ -62,6 +65,7 @@ class Binding:
         authorize: Authority,
         resolve: Resolver | None,
         obs: Observability,
+        planning: Planning | None = None,
     ):
         for value in (scope, operator, revision):
             _text(value)
@@ -74,6 +78,15 @@ class Binding:
         self.tools = {t.name: t for t in tools}
         if len(self.tools) != len(tools) or not callable(authorize):
             raise ValueError("invalid registry")
+        if planning is not None and (
+            type(planning) is not Planning
+            or not isinstance(provider, RoleProviders)
+            or provider.router is None
+            or planning.context.tools != tools
+            or resolve is not None
+        ):
+            raise ValueError("planning requires its own context, paired roles and catalog")
+        self.planning = planning
         self.provider, self.revision = provider, revision
         self.scope = fingerprint([scope, operator])
         self.operator = operator
@@ -116,9 +129,13 @@ class Binding:
             or any(type(t) is not Task for t in tasks)
         ):
             raise ValueError("invalid request")
-        if self.resolve is None and any(
-            t.recall is not None or t.verify is not None or (t.review and t.review.check)
-            for t in tasks
+        if (
+            self.resolve is None
+            and self.planning is None
+            and any(
+                t.recall is not None or t.verify is not None or (t.review and t.review.check)
+                for t in tasks
+            )
         ):
             raise ValueError("dynamic tasks require a resolver")
         if (validate := getattr(self.provider, "validate_limits", None)) is not None:
@@ -156,6 +173,7 @@ class Binding:
             [
                 self.scope,
                 self.revision,
+                *([self.planning.identity()] if self.planning else []),
                 self.authorized(),
                 *self._identity(),
                 _INSTRUCTIONS,
@@ -175,14 +193,30 @@ class Binding:
     def restore(self, state: Checkpoint):
         try:
             self.check_adapter(state)
-            tasks = (
-                self.resolve(state.run_id)
-                if self.resolve is not None
-                else tuple(_static(t.plan) for t in state.tasks)
-            )
-            if self.seal(tasks, Limits(**state.limits)) == state.binding and [
-                definition(t) for t in tasks
-            ] == [t.plan for t in state.tasks]:
+            limits = Limits(**state.limits)
+            if self.planning:
+                log = state.planning
+                control = self.planning.controller()
+                if (
+                    not log
+                    or self.seal((control,), limits) != state.binding
+                    or log.identity != self.planning.identity()
+                    or log.route_only != self.planning.route_only
+                    or log.needs_approval != self.planning.require_approval
+                    or log.max_repairs != self.planning.max_repairs
+                    or definition(control) != log.control(state).plan
+                ):
+                    raise PermissionError
+                tasks = flow.restore(state, self)
+            else:
+                tasks = (
+                    self.resolve(state.run_id)
+                    if self.resolve is not None
+                    else tuple(_static(t.plan) for t in state.tasks)
+                )
+                if state.planning or self.seal(tasks, limits) != state.binding:
+                    raise PermissionError
+            if [definition(t) for t in tasks] == [t.plan for t in state.tasks]:
                 restored = {t.task_id: task for t, task in zip(state.tasks, tasks, strict=True)}
                 return join(state, restored, self.tools)
         except Exception:
@@ -225,12 +259,16 @@ class Binding:
         """Recheck cheap, synchronous host generations after taking a DB lock."""
 
         plan = tuple(tasks)
+        checking = self.planning if plan else None
+        if checking:
+            plan = (*plan, checking.controller())
 
         def stamp():
             return (
                 self.authorized(),
                 self.revision,
                 self._identity(),
+                checking.identity() if checking else None,
                 tuple(
                     (tool.version, grant(tool, task))
                     for task in plan
@@ -252,7 +290,12 @@ class Binding:
         self, state: Checkpoint, *, task_id: int | None = None, additions: tuple[Item, ...] = ()
     ):
         tasks = self.restore(state)
-        for t in state.tasks:
+        if state.retired:
+            control = self.planning.controller()
+            if await control.verify(control.initial) is not True:
+                raise PermissionError("unverified planning sources")
+        steps = ordered(state) if any(t.receives for t in tasks.values()) else state.tasks
+        for t in steps:
             task = tasks[t.task_id]
             work = (
                 WorkingMemory(task) if t.work is None else load_work(task, self.tools, t.work)

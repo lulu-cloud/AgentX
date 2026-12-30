@@ -208,6 +208,9 @@ class Task:
     tools: tuple[str, ...]
     _: KW_ONLY
     depends_on: tuple[str, ...] = ()
+    # Scheduling an ordinary dependency does not grant access to its result.
+    # The host must explicitly approve these inputs and reverify their sources.
+    receives: tuple[str, ...] = ()
     require_refs: bool = False
     permissions: tuple[str, ...] = ("read",)
     scope: str = "default"
@@ -222,6 +225,7 @@ class Task:
         _text(self.scope)
         _names(self.tools)
         _names(self.depends_on)
+        _names(self.receives)
         _names(self.permissions)
         checked_items(self.initial, 1_048_576)
         if self.review is not None and (
@@ -230,6 +234,13 @@ class Task:
             <= set(self.tools)
         ):
             raise ValueError("invalid review")
+        if self.receives and (
+            self.key in self.receives
+            or not set(self.receives) <= set(self.depends_on)
+            or self.verify is None
+            or self.review is None
+        ):
+            raise ValueError("result inputs require verified, reviewed dependencies")
         if type(self.require_refs) is not bool:
             raise ValueError("invalid citation policy")
         for fn in (self.verify, self.recall):

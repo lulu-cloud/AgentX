@@ -21,6 +21,7 @@ from agentx.codex_cli import _POLICY, CodexCLI
 from agentx.llm import ModelError, Reply, Request, decode, encode
 from agentx.runtime import Limits
 from agentx.runtime.critic import Draft, Verdict
+from agentx.runtime.planning.contracts import OUTPUTS
 
 _URL = "https://api.deepseek.com/chat/completions"
 _FLASH = "deepseek-flash"
@@ -175,6 +176,14 @@ def _review_schema(model, snapshot):
     return schema
 
 
+def _planning_schema(request: Request, snapshot: dict) -> dict:
+    """The catalog is descriptive data. No executable business function may be exposed."""
+    model = OUTPUTS[request.name]
+    if snapshot.get("tools") != [] or request.schema != model.model_json_schema():
+        raise ModelError("configuration")
+    return _schema(model)
+
+
 def _body(request: Request) -> dict:
     # A fresh snapshot uses no orphaned native call IDs. Move schemas to the
     # real tools field and retain policy/version/output metadata in the snapshot.
@@ -184,7 +193,16 @@ def _body(request: Request) -> dict:
         raise ModelError("configuration")
     funcs = _controls()
     native = _NATIVE
-    if request.name == "runtime_review":
+    if request.name in OUTPUTS:
+        native = f"\n本次只调用唯一的 {request.name} 函数填写字段，不输出文本或请求其他操作。"
+        funcs = [
+            dict(
+                name=request.name,
+                description="提交一次结构化提议。",
+                parameters=_planning_schema(request, snapshot),
+            )
+        ]
+    elif request.name == "runtime_review":
         if tools:
             raise ModelError("configuration")
         native = "\n本次只调用唯一的 review 函数并填写字段，不输出文本或请求其他操作。"
@@ -319,7 +337,7 @@ def _usage(body: dict, maximum: int) -> dict:
     return usage
 
 
-def _translate(body: dict, role: str = "runtime_decide") -> tuple[dict, list[dict]]:
+def _translate(body: dict, role: str = "runtime_decide") -> tuple[dict | str, list[dict]]:
     """Extract only proposed functions. Never copy assistant prose or reasoning."""
     (choice,) = body["choices"]
     finish = choice["finish_reason"]
@@ -364,6 +382,11 @@ def _translate(body: dict, role: str = "runtime_decide") -> tuple[dict, list[dic
             raise ModelError("response")
         ids.add(identity)
         native.append({"id": identity, "name": name, "arguments": arguments})
+        if role in OUTPUTS:
+            if name != role or len(calls) != 1:
+                raise ModelError("response")
+            # Keep even malformed JSON intact for the Runtime's metered repair policy.
+            return arguments, native
         if role == "runtime_review":
             if name != "review" or len(calls) != 1:
                 raise ModelError("response")
@@ -509,7 +532,7 @@ class DeepSeek:
             metered = _usage(reply, request.output_tokens)
             stage = "action"
             action, functions = _translate(reply, request.name)
-            text = encode(action)
+            text = action if type(action) is str else encode(action)
             if self._key.get_secret_value() in text:
                 raise ModelError("denied")
             stage = "response_archive"

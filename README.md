@@ -8,6 +8,10 @@ AgentX 是独立的智能体平台，首个应用是股票研究。它要能接�
 
 第五轮在 Phase 2 中增加[邻段、有限补读和历史证据选择](docs/READING.md)。[第五轮工程评审](docs/reviews/round-05.md)区分已提交结果、离线重验和仍保留的失败。运行 `uv run --locked --offline python tests/reading_walkthrough.py` 可以看到四段输入如何只产生一条证据。合成演示不会调用真实服务。
 
+## 第十四轮 · 从用户问题到第一份任务图
+
+[初始规划](docs/PLANNING.md)让路由模型处理普通对话、澄清、单任务或多任务请求。需要拆题时，规划模型提出调查目标、依赖和验收条件，宿主校验后自动或经人工批准。执行器沿用同一份预算，恢复时读取已批准的 V1。可运行[合成收货单测试](tests/test_planning_runtime.py)，参阅[版本设计](docs/adr/0017-initial-planning.md)。旧固定图入口保留，执行中不能改图。
+
 ## 第十三轮 · 同一个草稿换一位审查者
 
 [静态角色路由](docs/adr/0016-role-providers.md)固定每个角色的提供方，让执行、局部审查、全局审查和停滞处理沿用同一份运行预算。参阅[接入与受限传输](docs/CRITIC.md)和[工程复审与验证边界](docs/reviews/round-13.md)。默认演示和 CI 不启动外部模型，也不需要真实实验档案。
@@ -83,7 +87,7 @@ uv run --locked --offline python -m agentx.evidence_demo --wrong-quote --trace
 
 - [跟着一次业务执行读源码](docs/EVIDENCE.md)包含输入、实际 Prompt、JSON Schema、失败修正、数据库和另获付费授权后才可使用的 HTTP 入口。
 - [DataX 四份合成样例回归](tests/test_datax_sample.py)使用固定提供方版本，单独验证旧价 20 与新指标输入 21。运行 `uv run --locked --offline pytest -q tests/test_datax_sample.py`，无需安装 DataX。
-- [持续研究与按需阅读](docs/adr/0007-continuous-research.md)是后续架构。第一版档案见 [ADR 0009](docs/adr/0009-research-state.md)。当前可以在固定任务内由模型按需选工具，未实现实时接入、监测、动态规划或交易能力。
+- [持续研究与按需阅读](docs/adr/0007-continuous-research.md)是后续架构。第一版档案见 [ADR 0009](docs/adr/0009-research-state.md)。当前支持受约束的初始规划和任务内按需读工具，未实现实时接入、监测、执行中重规划或交易能力。
 
 ## 一次模拟研究的日志和 Trace
 

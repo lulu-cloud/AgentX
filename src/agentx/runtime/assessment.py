@@ -46,7 +46,7 @@ class Round(BaseModel):
     def identify(self, state, task):
         return fingerprint(
             [
-                state.binding,
+                state.authority,
                 state.run_id,
                 task.task_id,
                 task.attempt_id,
