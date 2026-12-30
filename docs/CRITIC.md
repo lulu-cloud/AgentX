@@ -72,3 +72,11 @@ routes = RoleProviders(
 [受限传输](../src/agentx/structured_codex.py)在一次性目录执行单次结构化分析。审查只填 Verdict，执行器可填带 Claim 的交稿、信息不足、澄清或工具提议。引用从每条主张推导，实际工具继续由宿主执行。guided 只收窄当前投影中的编号和引用。CLI 要求显式提供缺省字段，与原生函数协议存在传输差异。缺失模型名只能由已明确配置的订阅通道接受，回报不符不能使用。输出 Token 只能在回执到达时检查，无法承诺服务端硬截断。
 
 新客户端在 Runtime 中必须通过明确标为订阅的角色接入。订阅启动要先单独启用同一个 CodexTrial。两条并发通路各有持久占用记录，宿主异常退出后保留。未确认对应进程已经结束前不能清除占用。失败仍占号，禁止按任务重建目录。旧 RuntimeCodex 的默认限制不变。调用记录按 role 对账，计价部分见 known_cost_micros。含未计价票时总价未知。详见 [ADR 0016](adr/0016-role-providers.md)。用 `uv run --locked --offline pytest -q tests/test_routing.py tests/test_structured_codex.py` 验证，无需任何真实账户。
+
+### 看懂一条被拦下的 PASS
+
+先读候选自己的 `claims`，再看 [Round](../src/agentx/runtime/assessment.py) 的 `hard`、`decision` 和 `disposition`。前两者分别是程序发现的结构问题和模型意见，最后一项才决定是否继续。
+
+一个合成例子是设备采样任务。假设工具名为 `read_sensor`，返回 `s1`。主张可以使用 `refs=["s1"]`。如需声明实际调用，用 `reads=["read_sensor"]`。传入“read_sensor 读取采样值”不能与记录里的工具名相等。未声明读取时允许空数组。指向同一工具但没有任何引用交集也不能通过[检查](../src/agentx/runtime/review.py)。名称与引用交集只是必要的定位，不能证明文字复述准确。
+
+模型通过时仍可能存在硬问题。程序会要求修正，遇到重复问题也可能停止。当前重复键只有同层的标准号和问题代码，能拦住换词重试，也可能合并不同的错误。要比较原句和反馈才能判断同一缺陷是否仍然存在。被拒收的内容、外部额度不足而未发出的调用都不能视为已通过的审查。参见[验证边界](reviews/round-13.md)。
