@@ -323,6 +323,8 @@ class Study:
                 review=ReviewPolicy(
                     objective=GOAL,
                     criteria=criteria,
+                    support=() if key == "price" or self.n == 4 else (1,),
+                    context_tools=tuple(t for t in allowed if t == "search_memory"),
                     level="global" if after else "step",
                     required_tools=tuple(t for t in allowed if t != "read_financials"),
                 ),
@@ -356,14 +358,23 @@ class Study:
         ):
             raise PermissionError("different evidence projection")
         ctx = self.ctx
-        # This fixture assigns a fixed meaning to each numbered claim. Inferring
-        # direction from the kind of an arbitrary real claim would be invalid.
-        insufficient = finding.kind == "uncertainty"
-        status = (
-            ctx.previous.hypotheses[0].status
-            if insufficient
-            else {"inference": "supported", "counterevidence": "challenged"}[finding.kind]
-        )
+        # Explicit application rule for this synthetic question. An adverse new
+        # assessment blocks upgrading H2 even when another new fact supports it.
+        # Re-evaluating an old source alone cannot change the previous position.
+        cited = ctx.resolve(finding.refs, hypothesis="H2", new=True)
+        incoming = {c.evidence: c.direction for c in cited if c.evidence in ctx.added}
+        if set(incoming) != set(ctx.added):
+            raise PermissionError("missing new observation")
+        directions = set(incoming.values())
+        insufficient = not directions.intersection({"support", "oppose"})
+        if insufficient:
+            status, expected = ctx.previous.hypotheses[0].status, "uncertainty"
+        elif "oppose" in directions:
+            status, expected = "challenged", "counterevidence"
+        else:
+            status, expected = "supported", "inference"
+        if finding.kind != expected:
+            raise PermissionError("claim incompatible with assessment direction")
         resolved = ()
         if answer.kind == "fact":
             [question] = [q for q in ctx.previous.questions if q.text == "毛利率是否改善？"]

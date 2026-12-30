@@ -66,6 +66,7 @@ class _State(_Object):
     detail_seen: list[str]
     previous: list[_Entry]
     feedback: list[_Feedback]
+    prior_reads: list[_Feedback] = Field(default_factory=list, exclude_if=lambda x: not x)
     human: list[_Exchange]
     actions: list[list[str]]
     stalls: int = Field(ge=0)
@@ -130,6 +131,7 @@ def dump_work(work: WorkingMemory) -> dict:
         detail_seen=sorted(work.detail_seen),
         previous=work.completed[: len(work.completed) - len(work.feedback)],
         feedback=work.feedback,
+        prior_reads=work.prior_reads,
         human=work.human,
         actions=[list(batch) for batch in work.actions],
         stalls=work.stalls,
@@ -172,6 +174,7 @@ def _restore(task: Task, tools: dict[str, Tool], data: _State) -> WorkingMemory:
     work.detail_seen = set(data.detail_seen)
     work.completed = [row.model_dump() for row in data.previous]
     work.feedback = [row.model_dump() for row in data.feedback]
+    work.prior_reads = [row.model_dump() for row in data.prior_reads]
     work.completed.extend(
         row.model_dump(exclude={"call_id", "arguments"}) for row in data.feedback
     )
@@ -210,7 +213,15 @@ def _validate(work: WorkingMemory, data: _State, items: dict[str, Item]):
         or data.invalid_streak != work.invalid_streak
     ):
         raise InvalidCheckpoint
-    for row in (*data.previous, *data.feedback):
+    if work.task.review and len(work.actions) > 1:
+        prior = data.previous[-len(work.actions[-2]) :]
+        if [r.model_dump(exclude={"call_id", "arguments"}) for r in data.prior_reads] != [
+            r.model_dump() for r in prior if r.status == "ok"
+        ]:
+            raise InvalidCheckpoint
+    elif work.prior_reads:
+        raise InvalidCheckpoint
+    for row in (*data.previous, *data.feedback, *data.prior_reads):
         if row.name and row.name not in work.task.tools:
             raise InvalidCheckpoint
         if (not row.name) != (row.status == "not_available"):

@@ -118,6 +118,7 @@ async def test_revision_without_tool_independent_request_audit_and_privacy():
     assert s.inputs[2]["items"][0]["detail"] == ""
     assert s.inputs[3]["items"][0]["detail"] == PAGE.detail
     assert "all parcels" not in encode(s.inputs[3]["review"]["candidate"])
+    assert not s.inputs[3]["review"]["feedback"] and not s.inputs[3]["review"]["instruction"]
     assert [c["review_target"] for c in status["calls"] if c.get("review_target")] == [
         a["target"],
         b["target"],
@@ -329,8 +330,21 @@ async def test_intervention_can_change_strategy_under_original_grant():
 @pytest.mark.parametrize(
     "responses,stop",
     [
-        ([DRAFT, MORE, DRAFT, assess(reason="Changing prose only")], "REPEATED"),
-        ([DRAFT, MORE, DRAFT, assess(code="MISREAD"), DRAFT, assess(code="SCOPE")], "LIMIT"),
+        (
+            [DRAFT, MORE, candidate("new text"), assess(reason="Changing prose only")],
+            "REPEATED",
+        ),
+        (
+            [
+                DRAFT,
+                MORE,
+                candidate("first"),
+                assess(code="MISREAD"),
+                candidate("again"),
+                assess(code="SCOPE"),
+            ],
+            "LIMIT",
+        ),
         ([DRAFT, assess(code="PLAN")], "OUTSIDE_PLAN"),
         ([DRAFT, assess("WAIT")], "WAIT"),
         ([DRAFT, assess("REJECT")], "REJECT"),
@@ -354,7 +368,7 @@ async def test_missing_criterion_read_claim_and_policy_failure_can_veto_model_pa
         review=replace(POLICY, check=check, criteria=("one", "two"), required_tools=("read",)),
     )
     draft = candidate(reads=["read"])
-    rt, rid = await start(Script(draft, OK, draft, OK), (task,))
+    rt, rid = await start(Script(draft, OK, candidate("updated", reads=["read"]), OK), (task,))
     assert (await rt.recover(rid))["reason"] == "review_repeated"
     first, _ = await rt.get_reviews(rid)
     assert first["decision"]["verdict"] == "PASS"
@@ -397,7 +411,12 @@ async def test_passive_memory_alone_cannot_prove_a_fact_or_be_laundered_by_globa
     s = Script(bad, OK, DRAFT, OK, bad, OK, DRAFT, OK)
     rt, rid = await start(s, (task, TOTAL))
     assert (await rt.recover(rid))["status"] == "completed"
-    assert [len(r["hard"]) for r in await rt.get_reviews(rid)] == [1, 0, 1, 0]
+    assert [[i["code"] for i in r["hard"]] for r in await rt.get_reviews(rid)] == [
+        ["CITATION", "MISSING"],
+        [],
+        ["CITATION", "MISSING"],
+        [],
+    ]
     assert (await rt.get_proposal(rid))["versions"] == {"p1": "1"}
 
 
@@ -426,7 +445,7 @@ async def test_global_is_a_verified_terminal_join_with_two_reviews_at_most():
     ):
         with pytest.raises(ValueError, match="closed plan"):
             await start(Script(), (STEP, bad))
-    s = Script(DRAFT, OK, DRAFT, assess(), DRAFT, assess(code="METHOD"))
+    s = Script(DRAFT, OK, DRAFT, assess(), candidate("new"), assess(code="METHOD"))
     rt, rid = await start(s, (STEP, TOTAL))
     assert (await rt.recover(rid))["status"] == "partial"
     assert (await rt.get_reviews(rid))[-1]["disposition"] == "LIMIT"
@@ -493,3 +512,102 @@ async def test_vague_feedback_cannot_start_a_revision():
     rt, rid = await start(s)
     assert (await rt.recover(rid))["reason"] == "invalid_output"
     assert len(s.calls) == 2
+
+
+async def test_default_added_after_validation_cannot_commit_an_unreadable_receipt():
+    claims = [dict(kind="fact", text="", refs=["p1"], covers=[1]) for _ in range(17)]
+    draft = dict(claims=claims)
+    length, extra = divmod(65525 - len(encode(draft)), len(claims))
+    for i, c in enumerate(claims):
+        c["text"] = "x" * (length + int(i < extra))
+    assert len(encode(draft)) <= 65536 < len(encode(Draft.model_validate(draft).model_dump()))
+    s = Script(action(answer=encode(draft), refs=["p1"]))
+    db = Local()
+    db.fail = "model.received"
+    rt, rid = await start(s, db=db)
+    with pytest.raises(StoreError):
+        await rt.recover(rid)
+    db.now += 40_000_000
+    result = await s.host(db).recover(rid)
+    assert result["reason"] == "invalid_output" and result["calls"][0]["metered"]
+    assert (await rt.recover(rid)) == result and not result["active"]
+
+
+@pytest.mark.parametrize("refs", [[], ["p1"]])
+async def test_global_cannot_delete_all_findings_for_a_pass(refs):
+    s = Script(
+        DRAFT,
+        OK,
+        candidate("unknown", kind="uncertainty", refs=refs),
+        OK,
+        DRAFT,
+        assess("WAIT"),
+    )
+    rt, rid = await start(s, (STEP, TOTAL))
+    assert (await rt.recover(rid))["status"] == "partial"
+    assert (await rt.get_reviews(rid))[1]["hard"][0]["code"] == "MISSING"
+    assert not await rt.get_proposal(rid)
+
+
+async def test_an_explicitly_bounded_question_can_remain_unknown_with_support():
+    task = replace(TOTAL, review=replace(TOTAL.review, support=()))
+    s = Script(DRAFT, OK, candidate("Not established from this page", kind="uncertainty"), OK)
+    rt, rid = await start(s, (STEP, task))
+    assert (await rt.recover(rid))["status"] == "completed"
+    assert (await rt.get_proposal(rid))["uncertainty_only"]
+
+
+async def test_issue_is_recorded_but_cannot_send_unanchored_instruction_back_to_executor():
+    s = Script(
+        DRAFT, assess(reason="当前分析不够深入。", suggestion="请你继续深入研究。", refs=[])
+    )
+    rt, rid = await start(s)
+    assert (await rt.recover(rid))["reason"] == "review_unanchored"
+    assert len(s.calls) == 2 and (await rt.get_reviews(rid))[0]["decision"]
+    s = Script(DRAFT, assess(refs=[], anchor="signed units"), candidate("signed quantity"), OK)
+    rt, rid = await start(s)
+    assert (await rt.recover(rid))["status"] == "completed"
+
+
+@pytest.mark.parametrize("global_review", [False, True])
+async def test_identical_resubmission_cannot_resample_pass(global_review):
+    prefix = (DRAFT, OK) if global_review else ()
+    s = Script(*prefix, DRAFT, assess(), DRAFT, OK)
+    rt, rid = await start(s, (STEP, TOTAL) if global_review else (STEP,))
+    await rt.recover(rid)
+    r = (await rt.get_reviews(rid))[-1]
+    assert r["disposition"] == "UNCHANGED" and r["critic_call"] is None
+    assert not await rt.get_proposal(rid)
+    assert len(s.calls) == len(prefix) + 3
+
+
+async def test_stall_preserves_unresolved_defect_and_draft_after_restart():
+    db = Local()
+    s = Script(
+        DRAFT,
+        MORE,
+        READ,
+        READ,
+        assess("NEED_MORE_EVIDENCE", code="METHOD", claim=0),
+        candidate("one delivery only"),
+        OK,
+    )
+
+    async def cut(d):
+        if d["checkpoint"] == "model.applied" and len(d["tasks"][0]["reviews"]) == 2:
+            raise StoreError("lost confirmation")
+
+    db.after = cut
+    rt, rid = await start(s, db=db)
+    with pytest.raises(StoreError):
+        await rt.recover(rid)
+    db.after = None
+    db.now += 40_000_000
+    restarted = s.host(db)
+    assert (await restarted.recover(rid))["status"] == "completed"
+    frame = s.inputs[5]["review"]
+    assert frame["candidate"] == decode(DRAFT["answer"])
+    assert [i["code"] for i in frame["feedback"]] == ["MISSING", "METHOD"]
+    assert frame["stalls"] == 2 and frame["version"] == 1
+    assert frame["prior_reads"][0]["call_id"] == s.hits[0][0].call_id
+    assert s.inputs[4]["review"]["prior_reads"] == frame["prior_reads"]

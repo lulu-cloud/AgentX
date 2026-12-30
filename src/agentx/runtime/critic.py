@@ -79,6 +79,7 @@ class Issue(_Object):
     refs: list[Ref] = Field(max_length=32, repr=False)
     reason: Text = Field(repr=False)
     suggestion: Text = Field(repr=False)
+    anchor: str = Field(default="", max_length=1024, repr=False)
 
     @model_validator(mode="after")
     def links(self):
@@ -130,10 +131,18 @@ class ReviewPolicy:
     level: Literal["step", "global"] = "step"
     required_tools: tuple[str, ...] = ()
     context_tools: tuple[str, ...] = ()
+    # None requires some substantive support. () explicitly permits only unknowns.
+    support: tuple[int, ...] | None = None
     check: Check | None = field(default=None, repr=False)
     revision: str = "1"
 
     def __post_init__(self):
+        if self.support is not None:
+            if type(self.support) is not tuple or any(
+                type(n) is not int or not 1 <= n <= len(self.criteria) for n in self.support
+            ):
+                raise ValueError("invalid support criteria")
+            _unique(self.support)
         for values in (self.criteria, self.required_tools, self.context_tools):
             if type(values) is not tuple:
                 raise ValueError("immutable policy required")
@@ -160,12 +169,13 @@ class ReviewPolicy:
 
     def definition(self):
         return dict(
-            version="critic/1",
+            version="critic/2",
             objective=self.objective,
             criteria=list(self.criteria),
             level=self.level,
             required_tools=list(self.required_tools),
             context_tools=list(self.context_tools),
+            support=None if self.support is None else list(self.support),
             check=self.check is not None,
             revision=self.revision,
         )

@@ -95,6 +95,10 @@ def inspect_receipt(
                 if set(action.refs) != set(draft.refs()):
                     raise ValueError("inconsistent citations")
                 row = candidate_action(draft, complete=action.action == "finish")
+            if reviewed:
+                # Adding optional defaults may push a previously valid answer over
+                # the durable Action byte cap. Never commit an unreadable receipt.
+                parse_action(encode(row))
         except Exception:
             return Outcome(usage, {"error": "invalid_output"})
         return Outcome(usage, {"action": row})

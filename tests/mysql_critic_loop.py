@@ -51,6 +51,7 @@ def test_reviewed_dossier_after_process_death_and_contention(tmp_path):
             source = json.loads(r["sources"][direct]["summary"])
             assert source["source"]["quote"] == "毛利率从32%提升至38%。"
             assert source["locator"] == "QL-2025Q2.pdf#page=9&paragraph=1"
+    assert [e["sid"] for e in rows("wrong_kind_rejected")] == [1203]
     approvals = {e["sid"]: e for e in rows("approval")}
     assert set(approvals) == set(investigations) - {1202}
     assert not approvals[1203]["approved"]

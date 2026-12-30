@@ -114,6 +114,7 @@ def checks(state, t, work, draft, complete):
     items = work.items()
     issues = []
     covered = set()
+    supported = set()
     reads = tuple(
         Read(row["name"], tuple(row["refs"])) for row in work.completed if row["status"] == "ok"
     )
@@ -150,6 +151,11 @@ def checks(state, t, work, draft, complete):
 
         if claim.kind != "uncertainty" and not set(claim.refs) - passive:
             citation("该主张没有直接材料，记忆不能单独作为依据。")
+        if (
+            claim.kind in ("fact", "evidence", "inference", "counterevidence")
+            and set(claim.refs) - passive
+        ):
+            supported.update(claim.covers)
         for tool in claim.reads:
             if not any(
                 r.name == tool and (not claim.refs or set(r.refs) & set(claim.refs))
@@ -160,6 +166,22 @@ def checks(state, t, work, draft, complete):
     for index in range(1, len(policy.criteria) + 1):
         if index not in covered:
             missing(index, "候选未覆盖该验收项。", "请逐项说明结论或尚缺依据。")
+    if complete:
+        required = policy.support
+        if required is None and not supported:
+            missing(
+                1, "没有任何附带原始依据的实质判断。", "保留可核查的判断或明确提交信息不足。"
+            )
+        elif required is not None:
+            for index in required:
+                if index not in supported:
+                    missing(
+                        index,
+                        "必答项只保留了假设、预测或未知。",
+                        "核对可用原文或明确提交信息不足。",
+                    )
+            if not required and not set(draft.refs()) - passive:
+                missing(1, "没有证据说明调查边界。", "注明调查依据或明确提交信息不足。")
     if complete and set(policy.required_tools) - {r.name for r in reads}:
         missing(1, "尚无必查工具的成功执行记录。", "请在原授权内核查必查项或报告信息不足。")
     if any(row["status"] != "completed" for row in steps(state, t)) and complete:
@@ -192,14 +214,28 @@ def checks(state, t, work, draft, complete):
     return issues
 
 
-def _sources(state, t, work):
-    return fingerprint([dump_work(work), steps(state, t)])
+def _sources(state, t, work, previous):
+    return fingerprint([dump_work(work), steps(state, t), [r.model_dump() for r in previous]])
+
+
+def _material(work):
+    return fingerprint(
+        [
+            sorted(
+                (ref, item.version, item.summary, item.detail)
+                for ref, item in work.items().items()
+            ),
+            sorted(work.detail_seen),
+            work.human,
+        ]
+    )
 
 
 def ensure_current(state, t, work, r):
     if (
         r.target != r.identify(state, t)
-        or r.source_digest != _sources(state, t, work)
+        or r.source_digest != _sources(state, t, work, t.reviews[:-1])
+        or r.material_digest != _material(work)
         or r.versions != {k: v.version for k, v in work.items().items()}
     ):
         raise InvalidCheckpoint("stale review target")
@@ -214,7 +250,8 @@ def _open(state, t, work, *, draft=None, call=None, complete=False, issues=None)
         complete=complete,
         hard=issues or [],
         versions={k: v.version for k, v in work.items().items()},
-        source_digest=_sources(state, t, work),
+        source_digest=_sources(state, t, work, t.reviews),
+        material_digest=_material(work),
     )
     r.target = r.identify(state, t)
     t.reviews.append(r)
@@ -241,6 +278,9 @@ def submit(state, t, work, call, action, now):
         return
     _open(state, t, work, draft=draft, call=call.call_id, complete=complete, issues=issues)
     call.result_refs = draft.refs()
+    if t.reviews[-1].unchanged(t.reviews[:-1]):
+        t.reviews[-1].disposition = "UNCHANGED"
+        t.finish("no_progress", "review_unchanged", now)
 
 
 def decide(state, t, work, call, action, now):
@@ -256,7 +296,7 @@ def decide(state, t, work, call, action, now):
         return
     r.critic_call = call.call_id
     r.decision = decision
-    r.disposition = r.decide(t.reviews[:-1])
+    r.disposition = r.decide(t.reviews[:-1], t.plan)
     if r.disposition == "PASS":
         t.answer = candidate_action(r.draft, complete=r.complete)["answer"]
         t.refs, t.result_call = r.draft.refs(), r.candidate_call
@@ -285,21 +325,37 @@ def projection(state, t, work):
     past = t.reviews[:-1] if current else t.reviews
     if current:
         ensure_current(state, t, work, current)
-    last = t.reviews[-1] if t.reviews else None
+    last = next((r for r in reversed(t.reviews) if r.draft), None)
+    # A stall is an additional hint, not a replacement for the original defect.
+    active = past[-2:] if past and past[-1].level == "stalled" else past[-1:]
+    if current and current.draft:
+        # Prior claim numbers cannot be interpreted against the new draft.
+        active = []
     return dict(
         level=current.level if current else policy.level,
         objective=policy.objective,
         criteria=list(policy.criteria),
         required_tools=list(policy.required_tools),
+        required_support=None if policy.support is None else list(policy.support),
         steps=steps(state, t),
         candidate=last.draft.model_dump() if last and last.draft else None,
         complete=last.complete if last and last.draft else None,
         version=last.version if last else 0,
-        feedback=[i.model_dump() for i in past[-1].feedback()] if past else [],
-        instruction=past[-1].disposition if past else "",
+        feedback=[i.model_dump() for row in active for i in row.feedback()],
+        feedback_source=[
+            dict(
+                version=row.version,
+                level=row.level,
+                target=row.target,
+                count=len(row.feedback()),
+            )
+            for row in active
+        ],
+        instruction=active[-1].disposition if active else "",
         revisions=sum(x.draft is not None for x in past),
         memory_only=sorted(memory_only(state, t, work)),
         observed_detail=sorted(work.detail_seen),
+        prior_reads=work.prior_reads if work.stalls else [],
         stalls=work.stalls,
         stall_reason=work.stall_reason,
         hard_stop=state.limits["max_stalls"],
@@ -321,6 +377,7 @@ def proposal(state):
                 target=r.target,
                 version=r.version,
                 draft=r.draft.model_dump(),
+                uncertainty_only=all(c.kind == "uncertainty" for c in r.draft.claims),
                 refs=t.refs.copy(),
                 versions={ref: r.versions[ref] for ref in t.refs},
             )

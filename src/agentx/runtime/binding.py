@@ -40,6 +40,7 @@ def _static(plan: dict) -> Task:
             criteria=tuple(policy["criteria"]),
             required_tools=tuple(policy["required_tools"]),
             context_tools=tuple(policy["context_tools"]),
+            support=tuple(policy["support"]) if policy["support"] is not None else None,
             revision=policy["revision"],
         )
         if policy

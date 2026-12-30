@@ -341,6 +341,17 @@ async def _challenge(app, resources):
         raise AssertionError("global rejection reached approval")
     denied = Job(study, 1203, resources)
     assert await denied.investigate()
+    changed = await denied.api.get_proposal(denied.sid, denied.command.investigation)
+    finding = changed["draft"]["claims"][0]
+    assert finding["kind"] == "counterevidence"
+    finding["kind"] = "inference"
+    try:
+        study.bind(changed)
+    except PermissionError as error:
+        assert str(error) == "claim incompatible with assessment direction"
+        emit("wrong_kind_rejected", sid=denied.sid)
+    else:
+        raise AssertionError("kind changed the direction")
     await denied.consent(False)
     assert await denied.drive() == "insufficient_information"
     assert len((await app.read(study.inputs))[1]) == 2

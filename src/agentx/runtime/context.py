@@ -64,6 +64,7 @@ class WorkingMemory:
         self.fresh = set(self.records)
         self.sent: set[str] = set()
         self.feedback: list[dict] = []
+        self.prior_reads: list[dict] = []
         self.completed: list[dict] = []
         self.human: list[dict] = []
         self.stalls = 0
@@ -106,6 +107,9 @@ class WorkingMemory:
             run.emit("memory.recalled", step, count=len(rows))
 
     def feedback_for(self, operations: list[dict], rows: list[Item], keys: tuple[str, ...]):
+        if self.task.review:
+            # One prior batch for investigating stalls. Never retain rejected arguments.
+            self.prior_reads = [row for row in self.feedback if row["status"] == "ok"]
         self.feedback = operations
         self.completed.extend(
             {"name": o["name"], "status": o["status"], "refs": o["refs"]} for o in operations

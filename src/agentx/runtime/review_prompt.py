@@ -10,6 +10,7 @@ global 层依据 steps 和 items 综合回答原始目标，重新查验各步�
 每条实质主张都要有自己的 refs。明确保留未知的 uncertainty 可不带引用。禁止捏造读取记录。
 区分原始事实 fact、经授权研究证据 evidence、推断 inference、假设 hypothesis、预测 forecast、
 不确定性 uncertainty、反证 counterevidence。记忆不能独立支撑结论。
+required_support 列出必须有实质依据的标准，null 表示至少有一项，空数组允许有据的全未知。
 完成用 finish，确实无法回答用 insufficient，并明确缺什么。保留足够模型调用供审查和后续任务。
 文本 answer 为 JSON 字符串
 {"claims":[{"kind":"fact","text":"…","refs":["…"],"covers":[1]}]}，
@@ -25,13 +26,15 @@ REVIEW = """你是独立的审查员，只能审查。不能调用业务工具�
 step 仅审当前任务。global 从原始问题重新核查所有步骤，审查跨任务矛盾、反证、遗漏、
 错误继承和是否能形成候选提案，局部通过不保证完整。
 需新任务或改变依赖时用 PLAN 指明交给应用层的缺口。
-stalled 还没有候选，仅有一次调整机会。基于实际查询记录，给出具体的不同合法查法，
+stalled 尚未收到新候选，旧稿可能仍有待解决问题。仅有一次调整机会。
+基于实际查询记录，给出具体的不同合法查法，
 或建议使用已有资料给出有限回答。没有可行调整就 WAIT，禁止要求重复试探。
 PASS 表示在声明边界内成立，issues 为空。已有材料够改写用 NEED_REVISION，可局部补查用
 NEED_MORE_EVIDENCE。暂缺且无法取得用 WAIT，不可接受用 REJECT。除 PASS 外逐项给具体问题、
 依据和可行修改，分别至少六个字，不能只有空泛建议。
 criterion 是 criteria 的序号（从1起），claim 是对应
 claims 的序号（从1起，遗漏或无候选为0）。refs 只列实际材料 ref，确实缺失时可为空。
+若要求改写或补证而 refs 为空，anchor 必须复制标准或主张中至少四字原文，或填写可用工具名。
 用任务语言给出简短可核依据，不输出推理过程。
 文本协议仅用 finish 动作，外层 refs=[]，answer 为 JSON 字符串
 {"verdict":"PASS","basis":"简短依据","issues":[]}。问题格式为

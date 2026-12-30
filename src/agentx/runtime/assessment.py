@@ -16,7 +16,10 @@ from agentx.runtime.critic import (
 )
 
 type Outcome = (
-    Disposition | Literal["pending", "LIMIT", "REPEATED", "OUTSIDE_PLAN", "NO_PROGRESS"]
+    Disposition
+    | Literal[
+        "pending", "LIMIT", "REPEATED", "OUTSIDE_PLAN", "NO_PROGRESS", "UNANCHORED", "UNCHANGED"
+    ]
 )
 CORRECTIONS = 2
 GLOBALS = 2
@@ -32,6 +35,7 @@ class Round(BaseModel):
     draft: Draft | None = Field(repr=False)
     versions: dict[str, str] = Field(repr=False)
     source_digest: str
+    material_digest: str
     hard: list[Issue] = Field(repr=False)
     target: str = ""
     critic_call: int | None = None
@@ -56,7 +60,34 @@ class Round(BaseModel):
         # Different wording, citation order and claim renumbering cannot buy more retries.
         return {(issue.criterion, issue.code) for issue in self.feedback()}
 
-    def decide(self, previous: list["Round"]) -> Outcome:
+    def unchanged(self, previous):
+        return self.draft is not None and any(
+            x.draft == self.draft
+            and x.complete == self.complete
+            and x.material_digest == self.material_digest
+            and x.hard == self.hard
+            for x in previous
+        )
+
+    def grounded(self, issue, plan):
+        if issue.refs:
+            return True
+        anchor = issue.anchor.strip()
+        if not anchor:
+            return False
+        if anchor in plan["tools"]:
+            return True
+        text = plan["review"]["criteria"][issue.criterion - 1]
+        return len(anchor) >= 4 and (
+            anchor in text
+            or (
+                issue.claim > 0
+                and self.draft
+                and anchor in self.draft.claims[issue.claim - 1].text
+            )
+        )
+
+    def decide(self, previous: list["Round"], plan) -> Outcome:
         verdict = self.decision.verdict
         if verdict in ("WAIT", "REJECT"):
             return verdict
@@ -66,6 +97,8 @@ class Round(BaseModel):
             return "OUTSIDE_PLAN"
         if verdict == "PASS" and not self.hard:
             return "PASS"
+        if any(not self.grounded(i, plan) for i in self.decision.issues):
+            return "UNANCHORED"
         if verdict == "PASS":
             verdict = "NEED_REVISION"
         if self.level == "global":
@@ -121,7 +154,10 @@ def consistent(state, t) -> bool:
             GLOBALS if r.level == "global" else CORRECTIONS + 1
         ):
             return False
-        if r.decision is None:
+        if r.unchanged(t.reviews[:n]):
+            if r.critic_call or r.decision or r.disposition != "UNCHANGED":
+                return False
+        elif r.decision is None:
             if r.critic_call or r.disposition != "pending":
                 return False
         else:
@@ -133,7 +169,7 @@ def consistent(state, t) -> bool:
                 or c.call_id <= last
                 or c.review_target != r.target
                 or c.result_digest != fingerprint({"action": decision_action(r.decision)})
-                or r.disposition != r.decide(t.reviews[:n])
+                or r.disposition != r.decide(t.reviews[:n], t.plan)
             ):
                 return False
             last = c.call_id

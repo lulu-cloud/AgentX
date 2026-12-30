@@ -11,6 +11,10 @@
 
 `Claim.kind` 分为原始事实、已授权证据、推断、假设、预测、不确定性和反证。`refs` 精确对应本条，`covers` 是完成标准的编号列表，`reads` 可声明成功读取的工具。正文中自由描述的工具行为仍需语义核查。必须核实的动作应配置为必查，或由应用核验实际调用。未显示的详情不能靠模型自述证明读过。
 
+`support` 决定明确声称完成时的最低证据要求。缺省至少一项有原始依据的事实、研究证据、推断或反证。`(1, 2)` 分别要求第一项和第二项满足。只有任务明确允许“全部未知”时设为空元组，仍须提供实际材料。不能达到门槛时可以报告 `insufficient`，保留资料不足状态。合成档案的最后一版允许完成“能否更新”的复核并得出不足判断。领域状态记为 `insufficient`，Runtime 记录的是复核动作完成。
+
+问题的 `criterion` 定位第几项标准，`claim` 定位本版第几条主张，遗漏用零。要求改写或补证且没有引文时，`anchor` 必须指向一段标准或主张的原文，或计划内的工具名。锚点存在仍不能证明建议有帮助。新一版语义审查不沿用旧主张编号的意见。查空时保留上次缺口及最近两批成功读取的参数，较早批次只有名称、结果和引用。
+
 ## 哪些状态会改变
 
 `WorkingMemory.request → Dispatcher._send → inspect_receipt → apply_result → review.submit / decide`。每个模型请求都走同一组资源、预留、计量、租约和回执。模型回执先持久化，应用后消费一次。任务、尝试、候选、材料版本、实际工作区和前置结果一起确定 `Round.target`。只有当前目标能接收该调用的意见。反馈写入当前检查点，重启按原调用核实，不能根据 Trace 决定重发。
@@ -22,7 +26,7 @@
 |NEED_MORE_EVIDENCE|局部可申请已有工具。汇总层不发工具请求，转交应用缺口|
 |WAIT、REJECT|保留待补条件或拒绝依据，结束本次任务，不自动唤醒|
 
-`Round.disposition` 另记 `REPEATED`、`LIMIT`、`OUTSIDE_PLAN` 或 `NO_PROGRESS`。无进展时最多一次介入，默认第二轮连续没有新材料时触发。第三次仍无进展会停止。振荡等硬停止优先。每任务最多两次局部修订，汇总最多两次审查。同一标准和同类反馈只给一次尝试，换措辞不能续期。跨类改写仍受总量约束。
+`Round.disposition` 另记 `REPEATED`、`LIMIT`、`OUTSIDE_PLAN` 或 `NO_PROGRESS`。`UNANCHORED` 表示意见缺少可定位依据。`UNCHANGED` 表示原样重交且没有新材料或硬检查变化，拒绝再次抽取模型意见。无进展时最多一次介入，默认第二轮连续没有新材料时触发。第三次仍无进展会停止。振荡等硬停止优先。每任务最多两次局部修订，汇总最多两次审查。同一标准和同类反馈只给一次尝试，换措辞不能续期。跨类改写仍受总量约束。
 
 `get_status` 和固定名称的 `runtime.step_review`、`runtime.stalled_review`、`runtime.global_review` Span 只提供操作信息。授权的 `get_reviews` 重验后返回分任务的审查历史，包括失败前的意见。`get_history` 中局部通过可见，不代表可发布。`get_proposal` 仅返回全局完成的版本化候选、引用及版本。应用仍须绑定原档案、生成 [ProgramProposal](RESEARCH.md)、执行人工审批和乐观版本检查。凭证、原文和意见不得抄入普通日志。
 
@@ -35,4 +39,4 @@ uv sync --locked
 uv run --locked pytest -q tests/test_critic.py tests/test_runtime_adapters.py
 ```
 
-[双会话强杀](../tests/mysql_critic_recovery.py)与[合成研究四版回读](../tests/mysql_critic_loop.py)由现有隔离 MySQL 入口执行，包含真实子进程退出、竞争写与回执核对。模型与人类点击为脚本模拟。见[实现决策](adr/0015-critic.md)。这不验证真实模型的判断正确率、跨主机调度或生产写入。
+[双会话强杀](../tests/mysql_critic_recovery.py)与[合成研究四版回读](../tests/mysql_critic_loop.py)由现有隔离 MySQL 入口执行，包含真实子进程退出、竞争写与回执核对。合成应用用目标假设的新评估决定支持或削弱，有新增反证时禁止调高评价。相同文字只修改主张类型不能改变假设方向。该判断限此夹具，通用层没有研究立场。模型与人类点击为脚本模拟。见[实现决策](adr/0015-critic.md)。这不验证真实模型的判断正确率、跨主机调度或生产写入。
