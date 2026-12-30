@@ -15,6 +15,7 @@ from agentx.runtime.gateway import Runtime
 from agentx.runtime.lifecycle import Event, Question, RunResult, Status, TaskResult
 from agentx.runtime.receipts import Receipt, Ticket, current_ticket
 from agentx.runtime.reliable import ReliableRuntime
+from agentx.runtime.resources import Resources
 
 __all__ = [
     "Budget",
@@ -28,6 +29,7 @@ __all__ = [
     "Limits",
     "Policy",
     "Question",
+    "Resources",
     "RetryableToolError",
     "RunResult",
     "Runtime",

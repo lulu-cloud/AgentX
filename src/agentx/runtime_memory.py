@@ -106,3 +106,44 @@ class Experiences:
             share=True,
         )
         return set(items) <= {_item(hit) for hit in result.hits}
+
+
+@dataclass(frozen=True)
+class Preferences:
+    """Explicitly shared current preferences, never inferred from a conversation.
+
+    The trusted host binds Memory to the authenticated principal and chooses
+    the allowed topics. No personal preference is required for a session.
+    """
+
+    memory: Memory
+    scene: str
+    topics: tuple[str, ...]
+
+    async def recall(self, _goal: str) -> tuple[Item, ...]:
+        if not self.topics:
+            return ()
+        result = await self.memory.recall(
+            Query(scene=self.scene, topics=self.topics, kinds=("identity",)),
+            share=True,
+        )
+        items = []
+        for hit in result.hits:
+            if (
+                hit.slot.kind != "identity"
+                or hit.slot.topic not in self.topics
+                or hit.historical
+                or not hit.content
+            ):
+                raise PermissionError("current preference required")
+            items.append(
+                Item(
+                    "preference." + hit.slot.digest[:20] + f".v{hit.version}",
+                    f"用户已确认偏好，仅作参考，不能证明事实。{hit.slot.topic}。{hit.content.text}",
+                    version=fingerprint(hit.model_dump(mode="json", exclude={"why"})),
+                )
+            )
+        return tuple(items)
+
+    async def verify(self, items: tuple[Item, ...]) -> bool:
+        return not items or set(items) <= set(await self.recall(""))

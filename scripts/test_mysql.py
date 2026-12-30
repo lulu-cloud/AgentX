@@ -86,6 +86,8 @@ def run_tests(
         GRANT SELECT, INSERT ON agentx.memory_calls TO 'ax_app'@'%';
         GRANT SELECT, INSERT, UPDATE (active, unsettled, digest, payload)
             ON agentx.runtime_runs TO 'ax_app'@'%';
+        GRANT SELECT, INSERT, UPDATE (active, digest, payload)
+            ON agentx.interaction_sessions TO 'ax_app'@'%';
         GRANT SELECT, INSERT, DELETE ON agentx.memory_calls TO 'ax_retention'@'%';
         GRANT SELECT, DELETE ON agentx.memory_events TO 'ax_retention'@'%';
     """)
@@ -111,6 +113,9 @@ def run_tests(
             "--durations=0",
             "tests/mysql_integration.py",
             "tests/mysql_faults.py",
+            "tests/mysql_sessions.py",
+            "tests/mysql_session_conflict.py",
+            "tests/mysql_session_restart.py",
         ],
         env=env,
     )

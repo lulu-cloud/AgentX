@@ -8,6 +8,7 @@ from agentx.runtime.budget import Exhausted
 from agentx.runtime.context import WorkingMemory
 from agentx.runtime.contracts import Action, Task, Tool, parse_action
 from agentx.runtime.lifecycle import Run, Status, Step, call_once, now
+from agentx.runtime.resources import Resources
 from agentx.runtime.tools import ToolExecutor
 
 
@@ -89,9 +90,11 @@ class TaskSlots:
     so only one coroutine may reacquire the shared permit. Releases never yield.
     """
 
-    def __init__(self, runs: asyncio.Semaphore, tasks: asyncio.Semaphore):
-        self._runs = runs
-        self._tasks = tasks
+    def __init__(self, resources: Resources, user: str):
+        self._runs = resources._permit("runs", user=user)
+        self._tasks = resources._permit("tasks")
+        self.models = resources._permit("models")
+        self.tools = resources._permit("tools")
         self._gate = asyncio.Lock()
         self._admitted = False
         self._active = 0
@@ -131,7 +134,6 @@ class Executor:
         provider: Provider,
         tools: dict[str, Tool],
         task_slots: TaskSlots,
-        tool_slots: asyncio.Semaphore,
     ):
         self.run = run
         self.task = task
@@ -139,7 +141,7 @@ class Executor:
         self.provider = provider
         self.work = WorkingMemory(task)
         self.tools = {name: tools[name] for name in task.tools}
-        self.dispatch = ToolExecutor(run, self.step, self.work, self.tools, tool_slots)
+        self.dispatch = ToolExecutor(run, self.step, self.work, self.tools, task_slots.tools)
         self.slots = task_slots
         self.holding = False
 
@@ -175,21 +177,25 @@ class Executor:
         run, step, work = self.run, self.step, self.work
         while True:
             run.check()
-            run.ledger.start_iteration()
-            step.iteration += 1
-            with run.obs.span("runtime.context"):
-                await work.recall(run, step)
-                await work.verify(run)
-                request, selection, visible = work.request(run, step, self.tools, self.provider)
-            run.emit(
-                "context.built",
-                step,
-                count=len(selection["trimmed"]),
-                input_bytes=selection["input_bytes"],
-                candidate_bytes=selection["candidate_bytes"],
-            )
-            work.check_grants()
-            action = await _decide(run, step, self.provider, request)
+            async with self.slots.models:
+                run.check()
+                run.ledger.start_iteration()
+                step.iteration += 1
+                with run.obs.span("runtime.context"):
+                    await work.recall(run, step)
+                    await work.verify(run)
+                    request, selection, visible = work.request(
+                        run, step, self.tools, self.provider
+                    )
+                run.emit(
+                    "context.built",
+                    step,
+                    count=len(selection["trimmed"]),
+                    input_bytes=selection["input_bytes"],
+                    candidate_bytes=selection["candidate_bytes"],
+                )
+                work.check_grants()
+                action = await _decide(run, step, self.provider, request)
             await work.verify(run)
             if action.action == "ask_human":
                 answer = await self.ask(

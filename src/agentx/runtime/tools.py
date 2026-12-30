@@ -20,6 +20,7 @@ from agentx.runtime.contracts import (
     checked_items,
 )
 from agentx.runtime.lifecycle import Run, Step, call_once
+from agentx.runtime.resources import Permit
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,7 +188,7 @@ class ToolExecutor:
         step: Step,
         work: WorkingMemory,
         tools: dict[str, Tool],
-        slots: asyncio.Semaphore,
+        slots: asyncio.Semaphore | Permit,
     ):
         self.run = run
         self.step = step

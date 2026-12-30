@@ -17,14 +17,14 @@ from agentx.runtime_schema_v1 import runs
 _CLOCK = sa.text("SELECT TIMESTAMPDIFF(MICROSECOND, '1970-01-01', UTC_TIMESTAMP(6))")
 
 
-def _check_key(scope: str, run_id: int, *, cursor: bool = False) -> None:
+def _check_key(scope: str, identity: int, *, cursor: bool = False) -> None:
     if (
         type(scope) is not str
         or not re.fullmatch("[a-f0-9]{64}", scope)
-        or type(run_id) is not int
-        or not (0 if cursor else 1) <= run_id < 1 << 63
+        or type(identity) is not int
+        or not (0 if cursor else 1) <= identity < 1 << 63
     ):
-        raise ValueError("invalid run identity")
+        raise ValueError("invalid storage identity")
 
 
 def _id(scope: str, run_id: int):
@@ -40,6 +40,19 @@ def _plain(value) -> bool:
     return value is None or type(value) in (str, int, float, bool)
 
 
+def _payload(state: dict, maximum: int) -> dict:
+    try:
+        if not _plain(state):
+            raise InvalidCheckpoint("non-JSON payload")
+        payload = encode(state)
+        raw = payload.encode("utf-8")
+        if len(raw) <= maximum:
+            return {"payload": payload, "digest": sha256(raw).hexdigest()}
+    except (TypeError, ValueError, RecursionError):
+        pass
+    raise InvalidCheckpoint("invalid or oversized payload")
+
+
 def _values(scope: str, run_id: int, state: dict) -> dict:
     if (
         type(state) is not dict
@@ -51,21 +64,11 @@ def _values(scope: str, run_id: int, state: dict) -> dict:
         or type(state.get("unsettled")) is not bool
     ):
         raise InvalidCheckpoint("inconsistent run envelope")
-    try:
-        if not _plain(state):
-            raise InvalidCheckpoint("non-JSON run payload")
-        payload = encode(state)
-        raw = payload.encode("utf-8")
-        if len(raw) <= MAX_BYTES:
-            return {
-                "active": state["active"],
-                "unsettled": state["unsettled"],
-                "payload": payload,
-                "digest": sha256(raw).hexdigest(),
-            }
-    except (TypeError, ValueError, RecursionError):
-        pass
-    raise InvalidCheckpoint("invalid or oversized run payload")
+    return {
+        "active": state["active"],
+        "unsettled": state["unsettled"],
+        **_payload(state, MAX_BYTES),
+    }
 
 
 def _load(scope: str, run_id: int, row) -> dict:
@@ -84,7 +87,18 @@ class _Missing(KeyError):
     """Only an authoritative missing row is a lookup miss."""
 
 
-class SQLRunStore:
+async def _insert_once(tx: AsyncSession, statement) -> None:
+    try:
+        await tx.execute(statement)
+    except sa.exc.IntegrityError as error:
+        if error.orig.args[:1] != (1062,):
+            raise
+    else:
+        return
+    raise RunExists("identity in use")
+
+
+class _Transactions:
     def __init__(self, sessions: async_sessionmaker[AsyncSession]):
         self._sessions = sessions
 
@@ -116,22 +130,22 @@ class SQLRunStore:
                 raise
         # Keep this boundary outside both __aexit__ and the exception handler.
         # An asynchronous context manager would reattach driver details via __context__.
-        raise StoreError("check authoritative run before continuing")
+        raise StoreError("check authoritative state before continuing")
+
+
+class SQLRunStore(_Transactions):
+    @staticmethod
+    async def _insert(tx: AsyncSession, scope: str, run_id: int, state: dict):
+        values = _values(scope, run_id, state)
+        statement = runs.insert().values(scope=scope, run_id=run_id, **values)
+        await _insert_once(tx, statement)
 
     async def create(self, scope: str, run_id: int, build: Callable[[int], dict]) -> None:
         _check_key(scope, run_id)
 
         async def insert(tx, apply):
             state = apply(build, await tx.scalar(_CLOCK))
-            values = _values(scope, run_id, state)
-            try:
-                await tx.execute(runs.insert().values(scope=scope, run_id=run_id, **values))
-            except sa.exc.IntegrityError as error:
-                if error.orig.args[:1] != (1062,):
-                    raise
-            else:
-                return
-            raise RunExists("run identity in use")
+            await self._insert(tx, scope, run_id, state)
 
         await self._transaction(insert)
 

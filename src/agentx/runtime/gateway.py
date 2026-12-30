@@ -9,9 +9,10 @@ from time import monotonic
 from agentx.llm import ModelError, Provider
 from agentx.observability import Observability
 from agentx.runtime.budget import Exhausted
-from agentx.runtime.contracts import Limits, Task, Tool, _number, _text
+from agentx.runtime.contracts import Limits, Task, Tool, _text
 from agentx.runtime.executor import Executor, TaskSlots
 from agentx.runtime.lifecycle import ACTIVE, Event, Question, Run, RunResult, Status
+from agentx.runtime.resources import Resources, configured
 
 _DEFAULTS = Limits()
 
@@ -25,12 +26,14 @@ class Runtime:
         tools: tuple[Tool, ...],
         *,
         obs: Observability | None = None,
-        max_runs: int = 1,
-        max_tasks: int = 4,
-        max_tools: int = 4,
+        max_runs: int | None = None,
+        max_tasks: int | None = None,
+        max_tools: int | None = None,
+        resources: Resources | None = None,
+        resource_user: str | None = None,
     ):
-        for n in (max_runs, max_tasks, max_tools):
-            _number(n)
+        self._resources = configured(resources, resource_user, max_runs, max_tasks, max_tools)
+        self._resource_user = resource_user
         if type(tools) is not tuple or any(type(t) is not Tool for t in tools):
             raise ValueError("invalid registry")
         self._tools = {tool.name: tool for tool in tools}
@@ -41,17 +44,12 @@ class Runtime:
         self._provider = provider
         self._obs = obs if obs is not None else Observability()
         self._runs: dict[int, Run] = {}
-        self._run_slots = asyncio.Semaphore(max_runs)
-        self._task_slots = asyncio.Semaphore(max_tasks)
-        self._tool_slots = asyncio.Semaphore(max_tools)
-        self._loop = None
 
     def submit(
         self, tasks: tuple[Task, ...], *, limits: Limits = _DEFAULTS, operator="local"
     ) -> int:
         loop = asyncio.get_running_loop()
-        if self._loop is not None and loop is not self._loop:
-            raise RuntimeError("one event loop required")
+        self._resources.bind()
         _text(operator)
         if (
             type(limits) is not Limits
@@ -72,7 +70,6 @@ class Runtime:
         run_id = secrets.randbits(63) or 1
         while run_id in self._runs:
             run_id = secrets.randbits(63) or 1
-        self._loop = loop
         run = self._runs[run_id] = Run(run_id, tasks, limits, operator, self._obs)
         run.job = loop.create_task(self._drive(run, tasks))
         return run_id
@@ -132,7 +129,7 @@ class Runtime:
 
     async def _drive(self, run: Run, tasks: tuple[Task, ...]):
         run.driving = True
-        slots = TaskSlots(self._run_slots, self._task_slots)
+        slots = TaskSlots(self._resources, self._resource_user or run.operator)
         with self._obs.span("runtime.run", run_id=run.run_id):
             try:
                 run.check()
@@ -177,7 +174,7 @@ class Runtime:
                     run.finish_task(step, Status.BLOCKED, "dependency")
                     return
             run.emit("task.scheduled", step)
-            executor = Executor(run, task, self._provider, self._tools, slots, self._tool_slots)
+            executor = Executor(run, task, self._provider, self._tools, slots)
             await executor.execute()
         except Exhausted as error:
             run.finish_task(step, Status.EXHAUSTED, error.args[0])

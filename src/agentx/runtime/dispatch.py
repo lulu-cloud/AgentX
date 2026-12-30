@@ -12,6 +12,7 @@ from agentx.runtime.checkpoint import Busy, Checkpoint, Invocation, TaskState
 from agentx.runtime.contracts import Action, RetryableToolError, Task
 from agentx.runtime.lifecycle import call_once
 from agentx.runtime.receipts import Lookup, Receipt, Ticket, _ticket
+from agentx.runtime.resources import Resources, WaitGroup
 from agentx.runtime.settlement import (
     Outcome,
     agrees,
@@ -34,12 +35,18 @@ from agentx.runtime.work_state import dump_work
 
 
 class Dispatcher:
-    def __init__(self, host: Binding, edit, max_tools: int, lookup: Lookup | None):
+    def __init__(self, host: Binding, edit, resources: Resources, lookup: Lookup | None):
         self.host, self.edit, self.lookup = host, edit, lookup
-        self.tools = asyncio.Semaphore(max_tools)
+        self.resources = resources
 
     async def advance(
-        self, state: Checkpoint, t: TaskState, task: Task, now: int, checked: set[int]
+        self,
+        state: Checkpoint,
+        t: TaskState,
+        task: Task,
+        now: int,
+        checked: set[int],
+        group: WaitGroup,
     ):
         """One runnable step of one task. The scheduler never overlaps sibling turns
         of this same task. Independent tasks can race for the last reservation.
@@ -103,22 +110,29 @@ class Dispatcher:
 
             await edit(rid, update, epoch)
             return
-        if t.proposals:
-            async with self.tools:
+        # No dispatch liability is created while waiting. Approval, authority,
+        # deadline and ownership are rechecked at reserve, intent and confirmation.
+        kind = "tools" if t.proposals else "models"
+        async with self.resources._permit(
+            kind, group=group, timeout=run.deadline - monotonic()
+        ) as queued:
+            if queued:
+                self.host.restore(state)
+                await self._verify(run, work)
+            if t.proposals:
                 auth = prepare_tool(task, self.host.tools, t)
                 await self._send(edit, state, t, run, work, None, {}, auth, checked)
-            return
-        run.ledger.start_iteration()
-        step.iteration += 1
-        with run.obs.span("runtime.context"):
-            request, _, visible = work.request(
-                run,
-                step,
-                {key: self.host.tools[key] for key in task.tools},
-                self.host.provider,
-            )
-        await self._send(edit, state, t, run, work, request, visible, None, checked)
-        return
+                return
+            run.ledger.start_iteration()
+            step.iteration += 1
+            with run.obs.span("runtime.context"):
+                request, _, visible = work.request(
+                    run,
+                    step,
+                    {key: self.host.tools[key] for key in task.tools},
+                    self.host.provider,
+                )
+            await self._send(edit, state, t, run, work, request, visible, None, checked)
 
     @staticmethod
     async def _verify(run, work, step=None, *, first=False):

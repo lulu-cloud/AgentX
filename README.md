@@ -8,6 +8,10 @@ AgentX 是独立的智能体平台，首个应用是股票研究。它要能接�
 
 第五轮在 Phase 2 中增加[邻段、有限补读和历史证据选择](docs/READING.md)。[第五轮工程评审](docs/reviews/round-05.md)区分已提交结果、离线重验和仍保留的失败。运行 `uv run --locked --offline python tests/reading_walkthrough.py` 可以看到四段输入如何只产生一条证据。合成演示不会调用真实服务。
 
+## 第十一轮 · 多会话与并发研究
+
+[Phase 5C 接入](docs/SESSIONS.md)在应用层按会话排队。两段对话可以并行，每个普通问题分配独立的运行和预算。后台任务仍可绕过聊天入口。先运行 `uv sync --locked` 和 `uv run --locked pytest -q tests/test_sessions.py tests/test_resources.py`，再读[架构决策](docs/adr/0014-sessions.md)与[隔离冲突及恢复实验](scripts/session_lab/)。真实实验需要单独授权，普通 CI 和示例不读取外部模型配置。
+
 ## 第十轮 · 进程被强制终止后，任务从哪一步继续
 
 [Phase 5B 可靠入口](docs/RECOVERY.md)通过宿主注入的存储重新发现运行，接着处理已登记的调用、澄清与审批。同一份预留一直保留到能够核销。对外部执行结果没有把握时会停下来。先用 `uv sync --locked` 和 `uv run --no-sync pytest -q tests/test_reliable_runtime.py` 离线检查，再看[隔离 MySQL 与强杀实验](docs/RECOVERY.md#faults)。[架构取舍](docs/adr/0013-reliable-runtime.md)、[独立复审与故障实验范围](docs/reviews/round-10.md)和[当前进度](docs/STATUS.md)单列。没有新增真实模型或生产访问。
@@ -139,7 +143,7 @@ uv run --locked python scripts/test_mysql.py --confirm-local-docker
 
 针对 [P2-09](docs/reviews/phase-01.md)，脚本拒绝 Docker Context、Host、Config、证书路径和 TLS Verify 环境覆盖。只检查当前 Context 元数据，要求 default 和 unix:///var/run/docker.sock，拒绝末端软链接或非套接字。所有容器操作固定使用该端点。CI 在 GitHub 托管的一次性 Ubuntu 虚拟机上执行相同检查。自定义 Context 和 Docker Desktop 的链接端点可能被拒绝。
 
-通过检查后，脚本新建一次性 `mysql:8.4` 容器，使用随机密码和本机回环端口，不读取现有数据库目标。一次性业务库升级到 0005。迁移账号另在空的 migration_trial 库验证升级、回退、再升级及拒绝非空回退。应用账号对 `runtime_runs` 有读、插入和指定的四列更新权。原表只允许按表读取和追加四张证据表、两张研究表、两张记忆表及 `scratch.probe`，不能操作迁移元数据、改写历史或执行 DDL。另设隔离留存账号，只能在两张记忆表上执行指定清除所需的操作。脚本结束时删除容器及匿名卷。缺少 Docker 或 MySQL 启动失败会报错。
+通过检查后，脚本新建一次性 `mysql:8.4` 容器，使用随机密码和本机回环端口，不读取现有数据库目标。一次性业务库升级到 0006。迁移账号另在空的 migration_trial 库验证升级、回退、再升级及拒绝非空回退。应用账号对 `runtime_runs` 有读、插入和指定的四列更新权。对 `interaction_sessions` 有读、插入和 active、digest、payload 三列更新权。原表只允许按表读取和追加四张证据表、两张研究表、两张记忆表及 `scratch.probe`，不能操作迁移元数据、改写历史或执行 DDL。另设隔离留存账号，只能在两张记忆表上执行指定清除所需的操作。脚本结束时删除容器及匿名卷。缺少 Docker 或 MySQL 启动失败会报错。
 
 ## 配置与事务
 

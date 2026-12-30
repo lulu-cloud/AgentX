@@ -19,11 +19,13 @@ from agentx.observability import Observability
 from agentx.persistence import DatabaseSettings, open_database
 from agentx.runtime.store import InvalidCheckpoint, RunExists, StoreError
 from agentx.runtime_sql import SQLRunStore
+from agentx.session_sql import SQLSessionStore
 
 EVIDENCE = ["evidence_assessments", "evidence_batches", "evidence_calls", "evidence_entries"]
 RESEARCH = ["research_calls", "research_versions"]
 APPEND_ONLY = EVIDENCE + ["memory_calls", "memory_events"] + RESEARCH
-BUSINESS = APPEND_ONLY + ["runtime_runs"]
+RUN_TABLES = APPEND_ONLY + ["runtime_runs"]
+BUSINESS = sorted(RUN_TABLES + ["interaction_sessions"])
 
 
 @pytest.fixture(scope="module")
@@ -51,7 +53,8 @@ async def schema(app):
             "0002": EVIDENCE,
             "0003": EVIDENCE + RESEARCH,
             "0004": APPEND_ONLY,
-            "0005": BUSINESS,
+            "0005": RUN_TABLES,
+            "0006": BUSINESS,
         }.get(versions[0] if versions else None, [])
         assert tables == ["alembic_version"] + expected
         return versions
@@ -87,7 +90,9 @@ def migration_history(app):
         ("upgrade", "0002"),
         ("upgrade", "0003"),
         ("upgrade", "0004"),
+        ("upgrade", "0005"),
         ("upgrade", "head"),
+        ("downgrade", "0005"),
         ("downgrade", "0004"),
         ("downgrade", "0003"),
         ("downgrade", "0002"),
@@ -113,17 +118,19 @@ def test_migrations_from_empty_schema(migration_history):
         ["0003"],
         ["0004"],
         ["0005"],
+        ["0006"],
+        ["0005"],
         ["0004"],
         ["0003"],
         ["0002"],
         ["0001"],
         [],
-        ["0005"],
+        ["0006"],
     ]
 
 
 def test_migration_refuses_drop_even_if_only_a_call_intent_exists(app, migration_history):
-    assert migration_history[-1] == ["0005"]
+    assert migration_history[-1] == ["0006"]
     isolated, env = migration_trial(app)
 
     async def seed():
@@ -233,6 +240,46 @@ def test_migration_refuses_drop_even_if_only_a_call_intent_exists(app, migration
             assert await SQLRunStore(sessions).discover("a" * 64, unsettled=True) == (1,)
 
     asyncio.run(verify_retained())
+    subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        env=env,
+        check=True,
+        timeout=30,
+    )
+    # Upgrade from a populated 0005 with an outstanding liability. Even a
+    # closed session is retained information and must prevent rollback.
+    assert asyncio.run(schema(isolated)) == ["0006"]
+    asyncio.run(verify_retained())
+
+    async def preserve_and_close():
+        async with open_database(isolated) as sessions:
+            async with sessions.begin() as tx:
+                for table in ("evidence_calls", "research_calls", "memory_calls"):
+                    assert list(await tx.scalars(text(f"SELECT payload FROM {table}"))) == [
+                        "synthetic"
+                    ]
+            await SQLSessionStore(sessions).create(
+                "a" * 64,
+                1,
+                lambda now: dict(scope="a" * 64, session_id=1, active=False, closed=True),
+            )
+
+    asyncio.run(preserve_and_close())
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", "downgrade", "0005"],
+        env=env,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode and b"refusing to drop nonempty session table" in result.stderr
+    assert asyncio.run(schema(isolated)) == ["0006"]
+
+    async def verify_closed():
+        async with open_database(isolated) as sessions:
+            state, _ = await SQLSessionStore(sessions).read("a" * 64, 1)
+            assert state["closed"] and not state["active"]
+
+    asyncio.run(verify_closed())
 
 
 @pytest.mark.asyncio
@@ -246,7 +293,7 @@ async def test_invalid_login_is_rejected(app):
 
 @pytest.mark.asyncio
 async def test_app_cannot_migrate(app, migration_history):
-    assert migration_history[-1] == ["0005"]
+    assert migration_history[-1] == ["0006"]
     async with open_database(app) as sessions:
         async with sessions.begin() as session:
             assert (await session.scalars(text("SHOW TABLES"))).all() == BUSINESS
@@ -265,10 +312,15 @@ async def test_app_cannot_migrate(app, migration_history):
                 async with sessions.begin() as session:
                     await session.execute(text(sql))
             assert error.value.orig.args[0] == 1142
-        for key in ("scope", "run_id"):
+        for name, key in (
+            ("runtime_runs", "scope"),
+            ("runtime_runs", "run_id"),
+            ("interaction_sessions", "scope"),
+            ("interaction_sessions", "session_id"),
+        ):
             with pytest.raises(exc.DBAPIError) as error:
                 async with sessions.begin() as session:
-                    await session.execute(text(f"UPDATE runtime_runs SET {key}={key}"))
+                    await session.execute(text(f"UPDATE {name} SET {key}={key}"))
             assert error.value.orig.args[0] == 1143
 
 
@@ -778,3 +830,242 @@ async def test_runtime_driver_failure_is_not_a_missing_run(app):
             await SQLRunStore(sessions).read("a" * 64, 1)
         assert failure.value.__context__ is None
         assert failure.value.__cause__ is None
+
+
+def _queue(scope, sid):
+    return lambda now: dict(
+        scope=scope,
+        session_id=sid,
+        active=True,
+        created=now,
+        phase="queued",
+        messages=["合成问题 🧭"],
+    )
+
+
+def _start(row, now):
+    if row["phase"] != "queued":
+        raise RunExists("head changed")
+    row.update(phase="running", started=now)
+
+
+@pytest.mark.asyncio
+async def test_session_partitions_indexes_and_corruption(app):
+    a, b = "a1" * 32, "b1" * 32
+    async with open_database(app, pool_size=1) as sessions:
+        store = SQLSessionStore(sessions)
+        for sid in (3, 1, 2):
+            await store.create(a, sid, _queue(a, sid))
+        with pytest.raises(RunExists) as duplicate:
+            await store.create(a, 1, _queue(a, 1))
+        assert duplicate.value.__context__ is None
+        with pytest.raises(KeyError):
+            await store.read(b, 1)
+        with pytest.raises(KeyError):
+            await store.change(b, 1, lambda *_: pytest.fail("unrelated edit"))
+        with pytest.raises(KeyError):
+            await store.for_start(b, 1, _start).create(b, 1, _initial(b, 1))
+        with pytest.raises(KeyError):
+            await store.runs.read(b, 1)
+        await store.create(b, 1, _queue(b, 1))
+        await store.change(a, 1, lambda s, n: s.update(active=False, title="🧭" * 18000))
+        with pytest.raises(InvalidCheckpoint):
+            await store.change(b, 1, lambda s, n: s.update(session_id=2))
+
+    async with open_database(app, pool_size=1) as sessions:
+        store = SQLSessionStore(sessions)
+        assert await store.discover(a, limit=1) == (2,)
+        assert await store.discover(a, after=2) == (3,)
+        assert await store.discover(a, after=3) == ()
+        assert await store.discover(b) == (1,)
+        doc, now = await store.read(a, 1)
+        assert not doc["active"] and doc["title"] == "🧭" * 18000
+        assert type(now) is int and now >= doc["created"] > 1_600_000_000_000_000
+        other, _ = await store.read(b, 1)
+        assert other["active"] and "title" not in other
+        async with sessions.begin() as tx:
+            await tx.execute(
+                text("UPDATE interaction_sessions SET active=0 WHERE scope=:s"),
+                {"s": b},
+            )
+        with pytest.raises(InvalidCheckpoint):
+            await store.read(b, 1)
+        with pytest.raises(InvalidCheckpoint):
+            await store.for_start(b, 1, _start).create(b, 1, _initial(b, 1))
+
+
+@pytest.mark.asyncio
+async def test_session_start_rolls_back_both_rows_on_rejection_or_run_collision(app):
+    key, run = ("c1" * 32, 1), ("d1" * 32, 1)
+    async with open_database(app, pool_size=1) as sessions:
+        store = SQLSessionStore(sessions)
+        await store.create(*key, _queue(*key))
+        before, _ = await store.read(*key)
+
+        def revoked(now):
+            raise PermissionError("generation changed")
+
+        with pytest.raises(PermissionError):
+            await store.for_start(*key, _start).create(*run, revoked)
+        with pytest.raises(InvalidCheckpoint):
+            await store.for_start(*key, _start).create(*run, _initial(run[0], 2))
+        with pytest.raises(KeyError):
+            await store.runs.read(*run)
+        assert (await store.read(*key))[0] == before
+        await store.runs.create(*run, _initial(*run))
+        checkpoint, _ = await store.runs.read(*run)
+        with pytest.raises(RunExists) as duplicate:
+            await store.for_start(*key, _start).create(*run, _initial(*run))
+        assert duplicate.value.__context__ is None
+        assert (await store.read(*key))[0] == before
+        assert (await store.runs.read(*run))[0] == checkpoint
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_cancel", [False, True])
+async def test_one_queue_head_only_one_start_or_cancel(app, with_cancel):
+    sid = 2 if with_cancel else 1
+    key, run = ("e1" * 32, sid), ("f1" * 32, sid)
+    async with open_database(app, pool_size=3) as sessions, asyncio.timeout(10):
+        store = SQLSessionStore(sessions)
+        await store.create(*key, _queue(*key))
+        barrier = asyncio.Barrier(3 if with_cancel else 2)
+
+        async def start():
+            await barrier.wait()
+            try:
+                await (
+                    SQLSessionStore(sessions)
+                    .for_start(*key, _start)
+                    .create(*run, _initial(*run))
+                )
+            except RunExists:
+                return False
+            return True
+
+        def cancel(row, now):
+            if row["phase"] == "queued":
+                row.update(phase="cancelled", active=False)
+                return True
+            return False
+
+        async def contender():
+            await barrier.wait()
+            return await SQLSessionStore(sessions).change(*key, cancel)
+
+        racers = [start(), start()]
+        if with_cancel:
+            racers.append(contender())
+        results = await asyncio.gather(*racers)
+        assert sum(results) == 1
+        current, _ = await store.read(*key)
+        if any(results[:2]):
+            first, _ = await store.runs.read(*run)
+            assert current["phase"] == "running" and current["started"] == first["created"]
+        else:
+            assert with_cancel and current["phase"] == "cancelled"
+            with pytest.raises(KeyError):
+                await store.runs.read(*run)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rollback", [False, True])
+async def test_session_lost_start_ack_checks_same_session_and_run(app, rollback):
+    sid = 2 if rollback else 1
+    key, run = ("a2" * 32, sid), ("b2" * 32, sid)
+    async with open_database(app, pool_size=1) as sessions:
+        store = SQLSessionStore(sessions)
+        await store.create(*key, _queue(*key))
+        dialect = sessions.kw["bind"].sync_engine.dialect
+        commit = dialect.do_commit
+        attempts = []
+
+        def hide_receipt(connection):
+            attempts.append(1)
+            (dialect.do_rollback if rollback else commit)(connection)
+            raise ConnectionResetError("synthetic loss of confirmation")
+
+        dialect.do_commit = hide_receipt
+        try:
+            with pytest.raises(StoreError) as failure:
+                await store.for_start(*key, _start).create(*run, _initial(*run))
+            assert failure.value.__context__ is None and attempts == [1]
+        finally:
+            dialect.do_commit = commit
+
+    async with open_database(app, pool_size=1) as fresh:
+        store = SQLSessionStore(fresh)
+        current, _ = await store.read(*key)
+        if rollback:
+            assert current["phase"] == "queued"
+            with pytest.raises(KeyError):
+                await store.runs.read(*run)
+        else:
+            assert current["phase"] == "running"
+            assert (await store.runs.read(*run))[0]["created"] == current["started"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abandon", ["cancel", "revoke", "allow"])
+async def test_session_start_checks_after_lock_wait_and_returns_connection(app, abandon):
+    sid = {"cancel": 1, "revoke": 2, "allow": 3}[abandon]
+    key, run = ("c2" * 32, sid), ("d2" * 32, sid)
+    async with open_database(app, pool_size=2, pool_timeout=1) as sessions, asyncio.timeout(10):
+        store = SQLSessionStore(sessions)
+        await store.create(*key, _queue(*key))
+        issued = asyncio.Event()
+        allowed = True
+
+        def capture(conn, cursor, statement, params, context, executemany):
+            if "FOR UPDATE" in statement and "interaction_sessions" in statement:
+                issued.set()
+
+        def authorize(row, now):
+            if not allowed:
+                raise PermissionError("withdrawn during wait")
+            _start(row, now)
+
+        async def contender():
+            try:
+                await store.for_start(*key, authorize).create(*run, _initial(*run))
+            except PermissionError:
+                return "revoke"
+            return "allow"
+
+        engine = sessions.kw["bind"].sync_engine
+        async with asyncio.TaskGroup() as group:
+            async with sessions.begin() as tx:
+                await tx.execute(
+                    text(
+                        "SELECT 1 FROM interaction_sessions WHERE scope=:s AND "
+                        "session_id=:i FOR UPDATE"
+                    ),
+                    {"s": key[0], "i": sid},
+                )
+                event.listen(engine, "before_cursor_execute", capture)
+                try:
+                    task = group.create_task(contender())
+                    await issued.wait()
+                    held_at = await tx.scalar(
+                        text("SELECT TIMESTAMPDIFF(MICROSECOND,'1970-01-01',UTC_TIMESTAMP(6))")
+                    )
+                    assert not task.done()
+                    if abandon == "cancel":
+                        task.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await task
+                    elif abandon == "revoke":
+                        allowed = False
+                finally:
+                    event.remove(engine, "before_cursor_execute", capture)
+        if abandon != "cancel":
+            assert task.result() == abandon
+        doc, _ = await store.read(*key)
+        if abandon == "allow":
+            run_data, _ = await store.runs.read(*run)
+            assert run_data["created"] == doc["started"] >= held_at
+        else:
+            assert doc["phase"] == "queued"
+            with pytest.raises(KeyError):
+                await store.runs.read(*run)
+        assert engine.pool.checkedout() == 0

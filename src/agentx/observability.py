@@ -26,6 +26,10 @@ __all__ = ["AsyncSpanExporter", "MemoryExporter", "Observability", "Usage"]
 
 # Only code-reviewed names, never dynamic labels, caller paths, messages or payloads.
 _MODULES = {
+    "session.create": "agentx.sessions",
+    "session.enqueue": "agentx.sessions",
+    "session.advance": "agentx.sessions",
+    "session.control": "agentx.sessions",
     "runtime.run": "agentx.runtime",
     "runtime.task": "agentx.runtime",
     "runtime.context": "agentx.runtime",

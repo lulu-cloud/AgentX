@@ -3,6 +3,7 @@
 import secrets
 
 from agentx.llm import decode
+from agentx.runtime.budget import Exhausted
 from agentx.runtime.checkpoint import (
     Checkpoint,
     Interaction,
@@ -76,11 +77,12 @@ def approved(
     if ready.tool.policy is not Policy.REQUIRE_APPROVAL or not t.question or not p:
         raise PermissionError("not approved")
     q = state.interaction(t.question)
+    if now >= q.expires_us:
+        raise Exhausted("human_timeout")
     if not (
         q.kind == "approval"
         and q.status == "answered"
         and q.approved is True
-        and q.expires_us > now
         and q.binding == state.binding
         and q.scope == t.plan["scope"]
         and q.iteration == t.iteration

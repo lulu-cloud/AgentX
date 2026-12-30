@@ -5,6 +5,7 @@ import secrets
 from collections.abc import Callable
 from dataclasses import asdict
 from functools import wraps
+from time import monotonic
 
 from agentx.llm import ModelError, Provider, encode, fingerprint
 from agentx.observability import Observability
@@ -14,6 +15,13 @@ from agentx.runtime.checkpoint import OPEN, Busy, Checkpoint, TaskState, micros
 from agentx.runtime.contracts import Limits, Task, Tool, _number, _text
 from agentx.runtime.dispatch import Dispatcher
 from agentx.runtime.receipts import Lookup
+from agentx.runtime.resources import (
+    QueueCancelled,
+    QueueExpired,
+    Resources,
+    WaitGroup,
+    configured,
+)
 from agentx.runtime.store import MAX_BYTES, InvalidCheckpoint, RunStore
 from agentx.runtime.transitions import prepare_tool
 from agentx.runtime.work_state import definition
@@ -82,14 +90,16 @@ class ReliableRuntime:
         resolve: Resolver | None = None,
         lookup: Lookup | None = None,
         obs: Observability | None = None,
-        max_runs: int = 1,
-        max_tasks: int = 4,
-        max_tools: int = 4,
+        max_runs: int | None = None,
+        max_tasks: int | None = None,
+        max_tools: int | None = None,
+        resources: Resources | None = None,
+        resource_user: str | None = None,
         lease_s: float = 15.0,
         reconcile_s: float = 300.0,
     ):
-        for cap in (max_runs, max_tasks, max_tools):
-            _number(cap)
+        self._resources = configured(resources, resource_user, max_runs, max_tasks, max_tools)
+        self._resource_user = resource_user or operator
         for seconds in (lease_s, reconcile_s):
             _number(seconds, 0, seconds=True)
         if lease_s < 0.1:
@@ -105,9 +115,8 @@ class ReliableRuntime:
             obs if obs is not None else Observability(),
         )
         self._scope, self._store = self._host.scope, store
-        self._runs, self._tasks = asyncio.Semaphore(max_runs), asyncio.Semaphore(max_tasks)
         self._lease, self._review = micros(lease_s), micros(reconcile_s)
-        self._dispatch = Dispatcher(self._host, self._edit, max_tools, lookup)
+        self._dispatch = Dispatcher(self._host, self._edit, self._resources, lookup)
 
     async def submit(
         self, tasks: tuple[Task, ...], *, limits: Limits = _DEFAULTS, run_id: int | None = None
@@ -237,7 +246,12 @@ class ReliableRuntime:
             state.close("cancelled", "cancelled", now)
             return True
 
-        return await self._edit(run_id, cancel)
+        self._resources.bind()
+        cancelled = await self._edit(run_id, cancel)
+        # A repeated control request also confirms a terminal state, even when
+        # the acknowledgement of the original cancellation was lost.
+        self._resources._cancel((self._scope, run_id))
+        return cancelled
 
     async def reconcile(self, run_id: int, call_id: int) -> bool:
         """Only approved lookup adapters can meter. This endpoint never resumes work."""
@@ -348,7 +362,7 @@ class ReliableRuntime:
         state.mark("run.claimed")
         return state.epoch
 
-    async def _keep(self, rid: int, epoch: int, done: asyncio.Event):
+    async def _keep(self, rid: int, epoch: int, done: asyncio.Event, group: WaitGroup):
         def renew(state, now):
             state.lease_until_us = min(state.deadline_us, now + self._lease)
 
@@ -358,26 +372,74 @@ class ReliableRuntime:
             except TimeoutError:
                 try:
                     await self._edit(rid, renew, epoch)
-                except (_Stopped, Busy):
+                except _Stopped:
+                    group.stop()
+                    return
+                except Busy:
+                    group.stop(Busy)
                     return
 
-    async def recover(self, run_id: int):
-        """An explicit scheduling pass. Parked runs have no job, heartbeat or live future."""
-        async with self._runs:
-            self._host.authorized()
-            epoch = await self._edit(run_id, self._claim)
-            if epoch is not None:
-                with self._host.obs.span("runtime.run", run_id=run_id):
-                    done = asyncio.Event()
-                    pulse = asyncio.create_task(self._keep(run_id, epoch, done))
-                    try:
-                        await self._drive(run_id, epoch)
-                    except _Stopped:
-                        pass
-                    finally:
-                        done.set()
-                        await pulse
-            return await self.get_status(run_id)
+    async def recover(self, run_id: int, *, queue_timeout_s: float | None = None):
+        """Schedule until parked or terminal. A shorter initial wait may return Busy.
+
+        Run admission occurs before claiming or renewing a lease. Only the database
+        clock determines deadline expiry. Time spent in any permit queue is not refunded.
+        """
+        if queue_timeout_s is not None:
+            _number(queue_timeout_s, 0, seconds=True)
+        self._host.authorized()
+        with self._resources._register((self._scope, run_id)) as group:
+            return await self._admit(run_id, queue_timeout_s, group)
+
+    async def _admit(self, run_id, queue_timeout_s, group):
+        if not self._resources._available(self._resource_user):
+            state, now = await self._read(run_id)
+            if not state.active:
+                return await self.get_status(run_id)
+            if now < state.lease_until_us:
+                raise Busy("active lease")
+            remaining = (state.deadline_us - now) / 1_000_000
+            queue_timeout_s = min(queue_timeout_s or remaining, remaining)
+        epoch = None
+        try:
+            async with self._resources._permit(
+                "runs", user=self._resource_user, group=group, timeout=queue_timeout_s
+            ):
+                self._host.authorized()
+                epoch = await self._edit(run_id, self._claim)
+                if epoch is not None:
+                    with self._host.obs.span("runtime.run", run_id=run_id):
+                        done = asyncio.Event()
+                        pulse = asyncio.create_task(self._keep(run_id, epoch, done, group))
+                        try:
+                            await self._drive(run_id, epoch, group)
+                        except _Stopped:
+                            pass
+                        finally:
+                            done.set()
+                            await pulse
+        except QueueCancelled:
+            pass  # A control request or heartbeat observed a terminal state.
+        except QueueExpired:
+            await self._queue_timeout(run_id, epoch)
+        return await self.get_status(run_id)
+
+    async def _queue_timeout(self, rid, epoch):
+        self._host.authorized()
+
+        def check(s, n):
+            if s.active and n >= s.deadline_us:
+                for task in s.tasks:
+                    s.detach(task)
+                s.check_time(n)
+            elif s.active and s.epoch == epoch and n < s.lease_until_us:
+                # Host elapsed time and DB time can differ. Yield our own lease
+                # after an interrupted scheduling pass without extending a deadline.
+                s.lease_until_us = 0
+            return s.active
+
+        if await self._edit(rid, check):
+            raise Busy("resource queue timeout")
 
     async def _owned(self, rid, epoch):
         state, now = await self._read(rid)
@@ -391,12 +453,13 @@ class ReliableRuntime:
         state.owned(epoch, now)
         return state, now
 
-    async def _drive(self, rid, epoch):
+    async def _drive(self, rid, epoch, group):
         checked: set[int] = set()
         while True:
             state, now = await self._owned(rid, epoch)
+            deadline = monotonic() + (state.deadline_us - now) / 1_000_000
             try:
-                async with asyncio.timeout((state.deadline_us - now) / 1_000_000):
+                async with asyncio.timeout(deadline - monotonic()):
                     tasks = await self._host.verify_all(state)
             except InvalidCheckpoint:
                 raise
@@ -415,7 +478,9 @@ class ReliableRuntime:
                 continue
             results = await asyncio.gather(
                 *(
-                    self._advance(rid, t.task_id, epoch, tasks[t.task_id], checked)
+                    self._advance(
+                        rid, t.task_id, epoch, tasks[t.task_id], checked, deadline, group
+                    )
                     for t in ready
                 ),
                 return_exceptions=True,
@@ -424,8 +489,10 @@ class ReliableRuntime:
                 if isinstance(result, BaseException):
                     raise result
 
-    async def _advance(self, rid, tid, epoch, task, checked):
-        async with self._tasks:
+    async def _advance(self, rid, tid, epoch, task, checked, deadline, group):
+        async with self._resources._permit(
+            "tasks", group=group, timeout=deadline - monotonic()
+        ):
             state, now = await self._owned(rid, epoch)
             step = state.task(tid)
 
@@ -449,7 +516,7 @@ class ReliableRuntime:
                 return
             with self._host.obs.span("runtime.task", task_id=tid, attempt_id=step.attempt_id):
                 try:
-                    await self._dispatch.advance(state, step, task, now, checked)
+                    await self._dispatch.advance(state, step, task, now, checked, group)
                 except Exhausted as error:
                     await finish("budget_exhausted", error.args[0])
                 except ModelError as error:
