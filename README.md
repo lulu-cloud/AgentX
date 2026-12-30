@@ -10,7 +10,7 @@ AgentX 是独立的智能体平台，首个应用是股票研究。它要能接�
 
 ## 第十一轮 · 多会话与并发研究
 
-[Phase 5C 接入](docs/SESSIONS.md)在应用层按会话排队。两段对话可以并行，每个普通问题分配独立的运行和预算。后台任务仍可绕过聊天入口。先运行 `uv sync --locked` 和 `uv run --locked pytest -q tests/test_sessions.py tests/test_resources.py`，再读[架构决策](docs/adr/0014-sessions.md)与[隔离冲突及恢复实验](scripts/session_lab/)。真实实验需要单独授权，普通 CI 和示例不读取外部模型配置。
+[Phase 5C 接入](docs/SESSIONS.md)在应用层按会话排队。两段对话可以并行，每个普通问题分配独立的运行和预算。后台任务仍可绕过聊天入口。先运行 `uv sync --locked` 和 `uv run --locked pytest -q tests/test_sessions.py tests/test_resources.py`，再读[架构决策](docs/adr/0014-sessions.md)与[隔离冲突及恢复实验](scripts/session_lab/)。见[独立复审、真实并发与测量限制](docs/reviews/round-11.md)。两组真实实验已按单独授权完成，普通 CI 和示例不读取外部模型配置。
 
 ## 第十轮 · 进程被强制终止后，任务从哪一步继续
 
