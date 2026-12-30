@@ -22,6 +22,7 @@ from agentx.runtime.resources import (
     WaitGroup,
     configured,
 )
+from agentx.runtime.review import proposal
 from agentx.runtime.store import MAX_BYTES, InvalidCheckpoint, RunStore
 from agentx.runtime.transitions import prepare_tool
 from agentx.runtime.work_state import definition
@@ -236,6 +237,21 @@ class ReliableRuntime:
             )
             for t in state.tasks
         )
+
+    async def get_reviews(self, run_id: int):
+        """Authorized review snapshots, including gaps. Never a domain commit token."""
+        state, _ = await self._control_read(run_id)
+        await self._host.verify_all(state)
+        return tuple(
+            dict(task_id=t.task_id, **r.model_dump()) for t in state.tasks for r in t.reviews
+        )
+
+    async def get_proposal(self, run_id: int):
+        state, _ = await self._control_read(run_id)
+        if state.active:
+            return None
+        await self._host.verify_all(state)
+        return proposal(state)
 
     async def _discover(self, after, limit, unsettled):
         valid = self._host.fence(())
@@ -553,7 +569,7 @@ class ReliableRuntime:
 
                 await self._edit(rid, stop, epoch)
 
-            if any(
+            if not (task.review and task.review.level == "global") and any(
                 t.plan["key"] in task.depends_on and t.status != "completed"
                 for t in state.tasks
             ):

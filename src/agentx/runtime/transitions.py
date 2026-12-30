@@ -3,6 +3,7 @@
 import secrets
 
 from agentx.llm import decode
+from agentx.runtime import review
 from agentx.runtime.budget import Exhausted
 from agentx.runtime.checkpoint import (
     Checkpoint,
@@ -130,7 +131,9 @@ def _model(
         t.finish("failed", call.error, now)
         return
     action = Action.model_validate(call.result["action"])
-    if action.action == "ask_human":
+    if call.review_target:
+        review.decide(state, t, work, call, action, now)
+    elif action.action == "ask_human":
         _ask(
             state,
             t,
@@ -176,6 +179,9 @@ def _model(
             complete and work.task.require_refs and not action.refs
         ):
             t.finish("failed", "invalid_refs", now)
+            return
+        if work.task.review:
+            review.submit(state, t, work, call, action, now)
             return
         t.answer, t.refs, t.result_call = action.answer, action.refs, call.call_id
         call.result_refs = t.refs
@@ -258,4 +264,6 @@ def feedback(state: Checkpoint, t: TaskState, work: WorkingMemory, now: int):
     t.work = dump_work(work)
     if reason := work.stalled(state.limits["max_stalls"]):
         t.finish("no_progress", reason, now)
+    else:
+        review.intervene(state, t, work)
     state.mark("work.updated")

@@ -11,6 +11,7 @@ from agentx.runtime.contracts import (
     Tool,
     action_schema,
 )
+from agentx.runtime.critic import ReviewPolicy
 from agentx.runtime.gateway import Runtime
 from agentx.runtime.lifecycle import Event, Question, RunResult, Status, TaskResult
 from agentx.runtime.receipts import Receipt, Ticket, current_ticket
@@ -31,6 +32,7 @@ __all__ = [
     "Question",
     "Resources",
     "RetryableToolError",
+    "ReviewPolicy",
     "RunResult",
     "Runtime",
     "Status",

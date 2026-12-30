@@ -8,6 +8,10 @@ AgentX 是独立的智能体平台，首个应用是股票研究。它要能接�
 
 第五轮在 Phase 2 中增加[邻段、有限补读和历史证据选择](docs/READING.md)。[第五轮工程评审](docs/reviews/round-05.md)区分已提交结果、离线重验和仍保留的失败。运行 `uv run --locked --offline python tests/reading_walkthrough.py` 可以看到四段输入如何只产生一条证据。合成演示不会调用真实服务。
 
+## 第十二轮 · 如何判断引用能否支持结论
+
+[Phase 6 分层审查](docs/CRITIC.md)让固定计划里的任务提交有引用的主张。局部审查可建议补读或改写，汇总审查独立核对原始目标。资料不足和全局未通过的结果都能追查。参阅 [ADR 0015](docs/adr/0015-critic.md) 与[合成研究闭环](scripts/critic_lab/)。普通演示与 CI 只用替身，不读取真实模型配置。
+
 ## 第十一轮 · 多会话与并发研究
 
 [Phase 5C 接入](docs/SESSIONS.md)在应用层按会话排队。两段对话可以并行，每个普通问题分配独立的运行和预算。后台任务仍可绕过聊天入口。先运行 `uv sync --locked` 和 `uv run --locked pytest -q tests/test_sessions.py tests/test_resources.py`，再读[架构决策](docs/adr/0014-sessions.md)与[隔离冲突及恢复实验](scripts/session_lab/)。见[独立复审、真实并发与测量限制](docs/reviews/round-11.md)。两组真实实验已按单独授权完成，普通 CI 和示例不读取外部模型配置。

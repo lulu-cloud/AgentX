@@ -20,6 +20,7 @@ from agentx._archive import claim, preserve, private_dir
 from agentx.codex_cli import _POLICY, CodexCLI
 from agentx.llm import ModelError, Reply, Request, decode, encode
 from agentx.runtime import Limits
+from agentx.runtime.critic import Draft, Verdict
 
 _URL = "https://api.deepseek.com/chat/completions"
 _FLASH = "deepseek-flash"
@@ -129,6 +130,23 @@ def _controls() -> list[dict]:
     ]
 
 
+def _schema(model):
+    # Inline local definitions so the native function is self-contained.
+    schema = model.model_json_schema()
+    definitions = schema.pop("$defs", {})
+
+    def expand(node):
+        if isinstance(node, list):
+            return [expand(v) for v in node]
+        if not isinstance(node, dict):
+            return node
+        if "$ref" in node:
+            return expand(definitions[node["$ref"].split("/")[-1]])
+        return {k: expand(v) for k, v in node.items() if k not in ("title", "pattern")}
+
+    return expand(schema)
+
+
 def _body(request: Request) -> dict:
     # A fresh snapshot uses no orphaned native call IDs. Move schemas to the
     # real tools field and retain policy/version/output metadata in the snapshot.
@@ -137,6 +155,21 @@ def _body(request: Request) -> dict:
     if type(tools) is not list or len(tools) > 125:
         raise ModelError("configuration")
     funcs = _controls()
+    native = _NATIVE
+    if request.name == "runtime_review":
+        if tools:
+            raise ModelError("configuration")
+        native = "\n本次只调用唯一的 review 函数并填写字段，不输出文本或请求其他操作。"
+        funcs = [
+            dict(
+                name="review", description="提交一次独立审查意见。", parameters=_schema(Verdict)
+            )
+        ]
+    elif request.name == "runtime_candidate":
+        for func in funcs:
+            if func["name"] in ("finish", "insufficient"):
+                func["parameters"] = _schema(Draft)
+        native += "直接填写 claims 数组，无需给出外层 answer、refs。"
     names = {"tools", *_CONTROL}
     for tool in tools:
         name = tool["name"]
@@ -159,7 +192,7 @@ def _body(request: Request) -> dict:
     return {
         "model": _FLASH,
         "messages": [
-            {"role": "system", "content": request.instructions + _NATIVE},
+            {"role": "system", "content": request.instructions + native},
             {"role": "user", "content": encode(snapshot)},
         ],
         "tools": [{"type": "function", "function": f} for f in funcs],
@@ -202,23 +235,29 @@ def _prior(slot: Path, cap: int) -> int:
     return amount
 
 
-def _reserve(directory: Path, cap: int, output_tokens: int) -> Path:
+def _reserve(directory: Path, cap: int, output_tokens: int, max_requests: int = 30) -> Path:
     """Across concurrent attempts, admit and record an intent before any I/O to a model."""
     amount = flash_reservation(output_tokens)
     with open(directory.parent / "budget.lock", "a", opener=_private) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if type(max_requests) is not int or not 1 <= max_requests <= 100:
+            raise ModelError("configuration")
         committed = 0
         for n, slot in enumerate(sorted(directory.iterdir()), 1):
             if slot.name != f"{n:03}" or slot.is_symlink():
                 raise ModelError("budget")
+            prior = decode((slot / "reservation.json").read_text(encoding="utf-8"))
+            if prior.get("max_requests", 30) != max_requests:
+                raise ModelError("budget")
             committed += _prior(slot, cap)
         if committed + amount > cap:
             raise ModelError("budget")
-        slot = claim(directory, 30)
+        slot = claim(directory, max_requests)
         preserve(
             slot / "reservation.json",
             {
                 "reserved_micro_cny": amount,
+                "max_requests": max_requests,
                 "max_micro_cny": cap,
                 "prior_micro_cny": committed,
                 "max_tokens": output_tokens,
@@ -250,7 +289,7 @@ def _usage(body: dict, maximum: int) -> dict:
     return usage
 
 
-def _translate(body: dict) -> tuple[dict, list[dict]]:
+def _translate(body: dict, role: str = "runtime_decide") -> tuple[dict, list[dict]]:
     """Extract only proposed functions. Never copy assistant prose or reasoning."""
     (choice,) = body["choices"]
     finish = choice["finish_reason"]
@@ -295,7 +334,16 @@ def _translate(body: dict) -> tuple[dict, list[dict]]:
             raise ModelError("response")
         ids.add(identity)
         native.append({"id": identity, "name": name, "arguments": arguments})
-        if name in _CONTROL:
+        if role == "runtime_review":
+            if name != "review" or len(calls) != 1:
+                raise ModelError("response")
+            action.update(action="finish", answer=arguments)
+        elif role == "runtime_candidate" and name in ("finish", "insufficient"):
+            if len(calls) != 1:
+                raise ModelError("response")
+            draft = Draft.model_validate(decode(arguments))
+            action.update(action=name, answer=arguments, refs=draft.refs())
+        elif name in _CONTROL:
             values = decode(arguments)
             if len(calls) != 1 or set(values) != set(_CONTROL[name][1]):
                 raise ModelError("response")
@@ -336,7 +384,11 @@ class DeepSeek:
         run: int,
         invocation: int = 1,
         transport: httpx.MockTransport | None = None,
+        max_requests: int = 30,
     ):
+        if type(max_requests) is not int or not 1 <= max_requests <= 100:
+            raise ModelError("configuration")
+        self._max_requests = max_requests
         self.max_micro_cny, self._key = _settings()
         self._transport = transport
         self.directory = private_dir(_root(root, "deepseek", run, invocation) / "calls")
@@ -386,7 +438,9 @@ class DeepSeek:
             wire = encode(body).encode()
             if self._key.get_secret_value().encode() in wire:
                 raise ModelError("denied")
-            slot = _reserve(self.directory, self.max_micro_cny, request.output_tokens)
+            slot = _reserve(
+                self.directory, self.max_micro_cny, request.output_tokens, self._max_requests
+            )
         except ModelError:
             raise
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
@@ -424,7 +478,7 @@ class DeepSeek:
             stage = "usage"
             metered = _usage(reply, request.output_tokens)
             stage = "action"
-            action, functions = _translate(reply)
+            action, functions = _translate(reply, request.name)
             text = encode(action)
             if self._key.get_secret_value() in text:
                 raise ModelError("denied")

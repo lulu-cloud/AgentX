@@ -116,6 +116,8 @@ def run_tests(
             "tests/mysql_sessions.py",
             "tests/mysql_session_conflict.py",
             "tests/mysql_session_restart.py",
+            "tests/mysql_critic_loop.py",
+            "tests/mysql_critic_recovery.py",
         ],
         env=env,
     )

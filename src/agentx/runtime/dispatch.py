@@ -1,11 +1,13 @@
 """Split external work at durable boundaries. No store callback awaits an adapter."""
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import asdict
 from functools import partial
 from time import monotonic
 
 from agentx.llm import ModelError, Request, fingerprint
+from agentx.runtime.assessment import pending
 from agentx.runtime.binding import Binding
 from agentx.runtime.budget import Exhausted
 from agentx.runtime.checkpoint import Busy, Checkpoint, Invocation, TaskState
@@ -13,6 +15,7 @@ from agentx.runtime.contracts import Action, RetryableToolError, Task
 from agentx.runtime.lifecycle import call_once
 from agentx.runtime.receipts import Lookup, Receipt, Ticket, _ticket
 from agentx.runtime.resources import Resources, WaitGroup
+from agentx.runtime.review import projection
 from agentx.runtime.settlement import (
     Outcome,
     agrees,
@@ -146,6 +149,8 @@ class Dispatcher:
                     step,
                     {key: self.host.tools[key] for key in task.tools},
                     self.host.provider,
+                    review=projection(state, t, work) if task.review else None,
+                    deciding=bool(pending(t)),
                 )
             await self._send(edit, state, t, run, work, request, visible, None, checked)
 
@@ -208,6 +213,7 @@ class Dispatcher:
                 operation=s.operation(step, step.ready().index if tool else None),
                 fingerprint=key,
                 retry_of=retry,
+                review_target=pending(step).target if pending(step) else "",
                 created_us=n,
                 reserved_tokens=0 if tool else ledger.limits.call_tokens,
                 reserved_micros=cost,
@@ -286,9 +292,18 @@ class Dispatcher:
 
     def _inspect(self, state: Checkpoint, ticket: Ticket, receipt: Receipt | None):
         try:
+            t = state.task(ticket.task_id)
+            # During a new invocation 'state' predates the reservation. A later
+            # reconciliation instead uses the original dispatch, never the current phase.
+            deciding = next(
+                (bool(c.review_target) for c in state.calls if c.call_id == ticket.call_id),
+                bool(pending(t)),
+            )
             return inspect_receipt(
                 ticket,
                 receipt,
+                reviewed=bool(t.plan.get("review")),
+                deciding=deciding,
                 model=self.host.provider.model,
                 allow_unreported=state.limits["allow_unreported_model"],
                 tool=self.host.tools.get(ticket.name) if ticket.kind == "tool" else None,
@@ -302,9 +317,18 @@ class Dispatcher:
         cap = tool.tool.timeout_s if tool else state.limits["model_timeout_s"]
         end = min(monotonic() + cap, deadline)
         try:
-            with obs.span(
-                f"runtime.{ticket.kind}", call_id=ticket.call_id, retry_of=retry_of
-            ) as metrics:
+            review = pending(state.task(ticket.task_id))
+            stage = (
+                obs.span(f"runtime.{review.level}_review", call_id=ticket.call_id)
+                if review
+                else nullcontext()
+            )
+            with (
+                stage,
+                obs.span(
+                    f"runtime.{ticket.kind}", call_id=ticket.call_id, retry_of=retry_of
+                ) as metrics,
+            ):
                 async with asyncio.timeout(end - monotonic()) as timer:
                     if tool:
                         items = await call_once(tool.tool.invoke(tool.params))

@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
 from agentx.llm import Reply, fingerprint
+from agentx.runtime.assessment import Round, consistent
 from agentx.runtime.budget import Exhausted, Ledger
 from agentx.runtime.contracts import Call, Limits
 from agentx.runtime.receipts import Ticket
@@ -68,6 +69,7 @@ class Invocation(_Data):
     # External proof may differ from an internal refusal (timeout, permission, size).
     receipt_digest: str = ""
     result_refs: list[str] = Field(default_factory=list, repr=False)
+    review_target: str = Field(default="", exclude_if=lambda value: not value)
 
     def ticket(self, run_id: int) -> Ticket:
         return Ticket(
@@ -152,6 +154,9 @@ class TaskState(_Data):
     answer: str = Field(default="", repr=False)
     refs: list[str] = Field(default_factory=list, repr=False)
     result_call: PositiveInt | None = None
+    reviews: list[Round] = Field(
+        default_factory=list, repr=False, exclude_if=lambda rows: not rows
+    )
 
     def finish(self, status: Stop, reason: str, now: int):
         self.status, self.reason, self.ended_us = status, reason, now
@@ -284,7 +289,17 @@ class Checkpoint(_Data):
                 exclude={"tasks", "calls", "humans", "binding", "scope", "limits", "adapter"}
             ),
             "tasks": [
-                t.model_dump(exclude={"plan", "work", "proposals", "visible", "answer", "refs"})
+                t.model_dump(
+                    exclude={
+                        "plan",
+                        "work",
+                        "proposals",
+                        "visible",
+                        "answer",
+                        "refs",
+                        "reviews",
+                    }
+                )
                 for t in self.tasks
             ],
             "calls": calls,
@@ -473,7 +488,8 @@ class Checkpoint(_Data):
                 return False
         for t in self.tasks:
             if (
-                (t.status in OPEN) == bool(t.ended_us)
+                not consistent(self, t)
+                or (t.status in OPEN) == bool(t.ended_us)
                 or bool(t.started_us) != (t.work is not None)
                 or (t.work is not None and t.work.get("version") != "work.v1")
                 or (t.iteration and not t.started_us)

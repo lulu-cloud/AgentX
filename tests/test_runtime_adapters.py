@@ -648,3 +648,63 @@ async def test_payment_and_protocol_limits_precede_the_first_slot(env, tmp_path)
         with pytest.raises(ModelError, match="configuration"):
             Runtime(cli, ()).submit(task, limits=invalid)
     assert not cli.slots
+
+
+@pytest.mark.asyncio
+async def test_separate_native_review_and_budget_pinned_at_first_call(tmp_path, env):
+    from test_reliable_runtime import Local
+
+    from agentx.runtime import ReliableRuntime, ReviewPolicy
+
+    seen = []
+
+    def send(req):
+        body = json.loads(req.content)
+        names = [row["function"]["name"] for row in body["tools"]]
+        snapshot = decode(body["messages"][-1]["content"])
+        assert snapshot["selection"]["input_bytes"] == len(req.content)
+        seen.append(names)
+        control = (
+            invoke("review", dict(verdict="PASS", basis="Signed row", issues=[]))
+            if (names == ["review"])
+            else invoke(
+                "finish",
+                dict(claims=[dict(kind="fact", text="Signed", refs=["p1"], covers=[1])]),
+            )
+        )
+        return httpx.Response(200, json=envelope(control))
+
+    def provider(count):
+        return DeepSeek(
+            tmp_path, run=1, max_requests=count, transport=httpx.MockTransport(send)
+        )
+
+    p = provider(100)
+    rt = ReliableRuntime(
+        p, (), store=Local(), scope="host", operator="one", revision="1", authorize=lambda: "v1"
+    )
+    task = Task(
+        "inspect",
+        "check",
+        (),
+        initial=(Item("p1", "Signed"),),
+        review=ReviewPolicy(objective="check", criteria=("Read the row",)),
+    )
+    limits = Limits(
+        input_micros=2,
+        output_micros=8,
+        call_tokens=1_051_000,
+        max_cost_micros=3_000_000,
+        tokens=3_000_000,
+    )
+    rid = await rt.submit((task,), limits=limits)
+    status = await rt.recover(rid)
+    assert status["status"] == "completed" and p.slots == [1, 2]
+    assert status["budget"]["cost_micros"] == 880
+    assert seen == [["finish", "insufficient", "ask_human"], ["review"]]
+    with pytest.raises(ModelError, match="budget"):
+        await provider(30).generate(TURN)
+    assert len(seen) == 2
+    for invalid in (0, 101, True):
+        with pytest.raises(ModelError, match="configuration"):
+            provider(invalid)

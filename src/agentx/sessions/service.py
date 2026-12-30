@@ -360,6 +360,18 @@ class Sessions:
         self._check(state.grant)
         return tuple(rows)
 
+    async def get_reviews(self, session_id: int, run_id: int) -> tuple[dict, ...]:
+        state, _, rt = await self._locate(session_id, run_id)
+        rows = await rt.get_reviews(run_id) if rt else ()
+        self._check(state.grant)
+        return rows
+
+    async def get_proposal(self, session_id: int, run_id: int) -> dict | None:
+        state, _, rt = await self._locate(session_id, run_id)
+        proposal = await rt.get_proposal(run_id) if rt else None
+        self._check(state.grant)
+        return proposal
+
     async def pending(self, session_id: int, run_id: int) -> tuple[dict, ...]:
         state, _, rt = await self._locate(session_id, run_id)
         result = await rt.pending(run_id) if rt else ()

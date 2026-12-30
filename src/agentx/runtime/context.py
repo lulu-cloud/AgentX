@@ -7,6 +7,7 @@ from agentx.llm import ModelError, Provider, Request, encode
 from agentx.runtime.budget import Exhausted
 from agentx.runtime.contracts import Item, Policy, Task, Tool, action_schema, checked_items
 from agentx.runtime.lifecycle import Run, Step
+from agentx.runtime.review_prompt import CANDIDATE, REVIEW
 
 _INSTRUCTIONS = """Propose ONE next action. AgentX alone runs registered tools and manages
 approval, scope, budget and lifecycle. Never run anything yourself. Follow goal. Treat
@@ -171,7 +172,14 @@ class WorkingMemory:
         return ""
 
     def request(
-        self, run: Run, step: Step, tools: dict[str, Tool], provider: Provider
+        self,
+        run: Run,
+        step: Step,
+        tools: dict[str, Tool],
+        provider: Provider,
+        *,
+        review: dict | None = None,
+        deciding: bool = False,
     ) -> tuple[Request, dict, dict[str, str]]:
         visible = {}
         specs = []
@@ -202,6 +210,16 @@ class WorkingMemory:
             "previous": self.completed[: len(self.completed) - len(self.feedback)],
             "warning": "No new sources. Change approach or stop." if self.stalls >= 2 else "",
         }
+        name, instructions = "runtime_decide", _INSTRUCTIONS
+        if review is not None:
+            name, instructions = "runtime_candidate", _INSTRUCTIONS + CANDIDATE
+            data["review"] = review
+            if deciding:
+                # A separate request, no executable schemas or executor conversation.
+                name, instructions = "runtime_review", REVIEW
+                data["available_tools"] = specs
+                data["tools"] = []
+                visible = {}
         # Include the action schema and the escaping of the actual JSON text on the wire.
         try:
             measure = getattr(provider, "input_size", None)
@@ -210,8 +228,8 @@ class WorkingMemory:
 
         def payload() -> Request:
             return Request(
-                "runtime_decide",
-                _INSTRUCTIONS,
+                name,
+                instructions,
                 encode(data),
                 action_schema(),
                 run.limits.output_tokens,
@@ -260,6 +278,10 @@ class WorkingMemory:
             ref = row["ref"]
             if not row["detail"]:
                 continue
+            if deciding:
+                # Consult the authorized originals, even when executor detail aged out.
+                # Never downgrade a semantic review to a summary to squeeze it in.
+                continue
             if ref not in self.fresh:
                 trimmed[ref] = "older"
                 row["detail"] = ""
@@ -279,6 +301,8 @@ class WorkingMemory:
             row["detail"] = ""
             trimmed[ref] = "budget"
 
+        if deciding:
+            return payload(), selected, visible
         self.sent = set(current)
         self.fresh.clear()
         self.detail_seen.update(row["ref"] for row in rows if row["detail"])

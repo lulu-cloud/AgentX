@@ -96,6 +96,7 @@ def definition(task: Task) -> dict:
         initial=[asdict(i) for i in task.initial],
         verify=task.verify is not None,
         recall=task.recall is not None,
+        **({"review": task.review.definition()} if task.review else {}),
     )
 
 

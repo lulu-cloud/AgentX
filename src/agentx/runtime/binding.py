@@ -11,7 +11,10 @@ from agentx.observability import Observability
 from agentx.runtime.checkpoint import Checkpoint, TaskState
 from agentx.runtime.context import _INSTRUCTIONS, WorkingMemory, _combine, grant
 from agentx.runtime.contracts import Item, Limits, Task, Tool, _text, action_schema
+from agentx.runtime.critic import ReviewPolicy
 from agentx.runtime.lifecycle import Run
+from agentx.runtime.review import join, validate_plan, validate_result
+from agentx.runtime.review_prompt import CANDIDATE, REVIEW
 from agentx.runtime.settlement import items_of
 from agentx.runtime.work_state import definition, load_work
 
@@ -20,7 +23,8 @@ type Authority = Callable[[], str | None]
 
 
 def _static(plan: dict) -> Task:
-    if plan["verify"] or plan["recall"]:
+    policy = plan.get("review")
+    if plan["verify"] or plan["recall"] or (policy and policy["check"]):
         raise PermissionError("trusted task resolver required")
     return Task(
         plan["key"],
@@ -30,6 +34,16 @@ def _static(plan: dict) -> Task:
         permissions=tuple(plan["permissions"]),
         depends_on=tuple(plan["depends_on"]),
         require_refs=plan["require_refs"],
+        review=ReviewPolicy(
+            objective=policy["objective"],
+            level=policy["level"],
+            criteria=tuple(policy["criteria"]),
+            required_tools=tuple(policy["required_tools"]),
+            context_tools=tuple(policy["context_tools"]),
+            revision=policy["revision"],
+        )
+        if policy
+        else None,
         initial=tuple(Item(**i) for i in plan["initial"]),
     )
 
@@ -79,7 +93,8 @@ class Binding:
         ):
             raise ValueError("invalid request")
         if self.resolve is None and any(
-            t.recall is not None or t.verify is not None for t in tasks
+            t.recall is not None or t.verify is not None or (t.review and t.review.check)
+            for t in tasks
         ):
             raise ValueError("dynamic tasks require a resolver")
         if (validate := getattr(self.provider, "validate_limits", None)) is not None:
@@ -91,6 +106,7 @@ class Binding:
         ):
             raise ValueError("invalid plan")
         TopologicalSorter(graph).prepare()
+        validate_plan(tasks, self.tools)
         capabilities = []
         for task in tasks:
             if task.verify is None and (
@@ -124,6 +140,7 @@ class Binding:
                 asdict(limits),
                 [definition(t) for t in tasks],
                 capabilities,
+                *([CANDIDATE, REVIEW] if any(t.review for t in tasks) else []),
             ]
         )
 
@@ -137,7 +154,8 @@ class Binding:
             if self.seal(tasks, Limits(**state.limits)) == state.binding and [
                 definition(t) for t in tasks
             ] == [t.plan for t in state.tasks]:
-                return {t.task_id: task for t, task in zip(state.tasks, tasks, strict=True)}
+                restored = {t.task_id: task for t, task in zip(state.tasks, tasks, strict=True)}
+                return join(state, restored, self.tools)
         except Exception:
             pass
         raise PermissionError("plan, capability or grant changed")
@@ -229,5 +247,7 @@ class Binding:
             ):
                 raise PermissionError("unverified sources")
             work.check_grants()
+            if task.review and t.answer:
+                validate_result(state, t, work)
         self.restore(state)
         return tasks

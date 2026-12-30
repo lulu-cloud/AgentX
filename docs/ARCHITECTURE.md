@@ -33,7 +33,11 @@ flowchart TD
     App --> Evidence["Evidence"]
     App --> Memory["Memory Engineering"]
     App --> Planner["通用 Planner"]
-    App --> Policy["领域规则与分层 Critic"]
+    App --> Policy["原始目标、领域规则与验收标准"]
+    Policy --> Review["局部与全局审查"]
+    Runtime --> Review
+    Review --> Context
+    Review --> ModelPort
     App --> Runtime["通用 Runtime"]
     Runtime --> Scheduler["Scheduler"]
     Runtime --> Executor["Executor 与 Working Memory"]
@@ -297,6 +301,26 @@ DataX 负责文档工程。原件、来源、披露时间、修订、逐页或�
 Research State 按研究档案维护版本，研究对象不承担版本身份。短事务内先鉴权并查幂等键。同键同内容返回原回执，同键异内容拒绝。首次提交须核验证据，以预期版本为更新条件，原子保存新版本与提交回执。版本冲突先重读、重验，内容改变须以新提案提交。无法消解时交人工，不按最后写入时间覆盖。记忆引用仅基于已提交版本发布，漏发可按版本重建。
 
 COMMIT 发出后断连时，提交结果未知。恢复时用独立连接按原幂等键核对权威回执。已提交则复用，确认未提交才可重新鉴权、重验并按原键重试。暂未查到回执不能证明已回滚，未判明前挂起核对，禁止直接重做或推进检查点。
+
+## 已实现的固定计划审查
+
+按 [ADR 0015](adr/0015-critic.md)，应用注入规则，Runtime 调度独立的模型请求和回执。审查员没有领域写权限。固定的只读汇总节点能查看未完成步骤的状态，不能借此启动新的业务调查。普通依赖仍要求前置成功。跨任务合并必须经汇总方重新授权并校验原始材料。[协议与限制](CRITIC.md)列出哪些结果能交给应用。
+
+```mermaid
+flowchart TD
+    E[Executor] --> C[候选与逐条引用]
+    C --> D[程序校验]
+    D --> S[Step Critic]
+    E -->|即将因无进展停止| N[一次调查建议]
+    N -->|保留原计数| E
+    S -->|有限修订| E
+    S -->|步骤结束| J[授权重验与固定汇总]
+    J --> G[Global Critic]
+    G -->|缺口| A[应用层保留问题]
+    G -->|全部通过| P[待审提案]
+    P --> H[人工核准与领域版本校验]
+    H --> R[Research State]
+```
 
 ## 谁决定下一步
 

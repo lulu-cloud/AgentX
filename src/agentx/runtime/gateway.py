@@ -58,6 +58,8 @@ class Runtime:
             or any(type(t) is not Task for t in tasks)
         ):
             raise ValueError("invalid request")
+        if any(t.review for t in tasks):
+            raise ValueError("review requires durable execution")
         if (validate := getattr(self._provider, "validate_limits", None)) is not None:
             validate(limits)
         graph = {t.key: t.depends_on for t in tasks}

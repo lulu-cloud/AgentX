@@ -10,6 +10,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from agentx.llm import decode, encode
+from agentx.runtime.critic import ReviewPolicy
 
 
 class Policy(StrEnum):
@@ -213,6 +214,7 @@ class Task:
     initial: tuple[Item, ...] = field(default=(), repr=False)
     recall: Recall | None = field(default=None, repr=False)
     verify: Verify | None = field(default=None, repr=False)
+    review: ReviewPolicy | None = field(default=None, repr=False)
 
     def __post_init__(self):
         _text(self.key)
@@ -222,6 +224,12 @@ class Task:
         _names(self.depends_on)
         _names(self.permissions)
         checked_items(self.initial, 1_048_576)
+        if self.review is not None and (
+            type(self.review) is not ReviewPolicy
+            or not set(self.review.required_tools + self.review.context_tools)
+            <= set(self.tools)
+        ):
+            raise ValueError("invalid review")
         if type(self.require_refs) is not bool:
             raise ValueError("invalid citation policy")
         for fn in (self.verify, self.recall):

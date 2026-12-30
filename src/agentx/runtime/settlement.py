@@ -2,9 +2,10 @@
 
 from dataclasses import asdict, dataclass, field
 
-from agentx.llm import Reply, encode, fingerprint
+from agentx.llm import Reply, decode, encode, fingerprint
 from agentx.runtime.checkpoint import Checkpoint, Invocation
 from agentx.runtime.contracts import Item, Policy, Tool, checked_items, parse_action
+from agentx.runtime.critic import Draft, Verdict, candidate_action, decision_action
 from agentx.runtime.receipts import Receipt, Ticket
 
 
@@ -40,6 +41,8 @@ def inspect_receipt(
     model: str,
     allow_unreported: bool,
     tool: Tool | None,
+    reviewed: bool = False,
+    deciding: bool = False,
 ) -> Outcome:
     """Invalid attestations prove nothing. A malformed *known reply* is a failure."""
     absent = Outcome(None, None)
@@ -82,9 +85,19 @@ def inspect_receipt(
             return Outcome(usage, {"error": reason})
         try:
             action = parse_action(reply.text)
+            row = action.model_dump(mode="json")
+            if deciding:
+                if action.action != "finish" or action.refs:
+                    raise ValueError("critic has no action capability")
+                row = decision_action(Verdict.model_validate(decode(action.answer)))
+            elif reviewed and action.action in ("finish", "insufficient"):
+                draft = Draft.model_validate(decode(action.answer))
+                if set(action.refs) != set(draft.refs()):
+                    raise ValueError("inconsistent citations")
+                row = candidate_action(draft, complete=action.action == "finish")
         except Exception:
             return Outcome(usage, {"error": "invalid_output"})
-        return Outcome(usage, {"action": action.model_dump(mode="json")})
+        return Outcome(usage, {"action": row})
     if receipt.items is not None:
         if ticket.kind != "tool" or tool is None:
             return absent
