@@ -259,11 +259,11 @@ def feedback(state: Checkpoint, t: TaskState, work: WorkingMemory, now: int):
         )
         rows.extend(Item(**i) for i in p.items)
     work.feedback_for(entries, rows, tuple(p.key for p in t.proposals))
-    t.visible.clear()
     t.proposals.clear()
     t.work = dump_work(work)
     if reason := work.stalled(state.limits["max_stalls"]):
         t.finish("no_progress", reason, now)
     else:
         review.intervene(state, t, work)
+    t.visible.clear()
     state.mark("work.updated")

@@ -249,6 +249,7 @@ def _open(state, t, work, *, draft=None, call=None, complete=False, issues=None)
         draft=draft,
         complete=complete,
         hard=issues or [],
+        available_tools=sorted(t.visible),
         versions={k: v.version for k, v in work.items().items()},
         source_digest=_sources(state, t, work, t.reviews),
         material_digest=_material(work),
@@ -290,7 +291,12 @@ def decide(state, t, work, call, action, now):
     ensure_current(state, t, work, r)
     decision = Verdict.model_validate(decode(action.answer))
     try:
-        _require_links(work.task.review, r.draft, decision.issues, work.items().keys())
+        _require_links(
+            work.task.review,
+            r.visible_draft(t.reviews[:-1]),
+            decision.issues,
+            work.items().keys(),
+        )
     except ValueError:
         t.finish("failed", "invalid_issue", now)
         return

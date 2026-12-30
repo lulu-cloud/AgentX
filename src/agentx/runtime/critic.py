@@ -169,7 +169,7 @@ class ReviewPolicy:
 
     def definition(self):
         return dict(
-            version="critic/2",
+            version="critic/3",
             objective=self.objective,
             criteria=list(self.criteria),
             level=self.level,

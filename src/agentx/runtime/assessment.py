@@ -36,6 +36,7 @@ class Round(BaseModel):
     versions: dict[str, str] = Field(repr=False)
     source_digest: str
     material_digest: str
+    available_tools: list[str]
     hard: list[Issue] = Field(repr=False)
     target: str = ""
     critic_call: int | None = None
@@ -69,22 +70,26 @@ class Round(BaseModel):
             for x in previous
         )
 
-    def grounded(self, issue, plan):
+    def visible_draft(self, previous):
+        if self.level != "stalled":
+            return self.draft
+        return next(
+            (r.draft for r in reversed(previous) if r.version == self.version and r.draft), None
+        )
+
+    def grounded(self, issue, plan, previous):
+        anchor = issue.anchor.strip()
+        if anchor in plan["tools"]:
+            return anchor in self.available_tools
         if issue.refs:
             return True
-        anchor = issue.anchor.strip()
         if not anchor:
             return False
-        if anchor in plan["tools"]:
-            return True
+        draft = self.visible_draft(previous)
         text = plan["review"]["criteria"][issue.criterion - 1]
         return len(anchor) >= 4 and (
             anchor in text
-            or (
-                issue.claim > 0
-                and self.draft
-                and anchor in self.draft.claims[issue.claim - 1].text
-            )
+            or (issue.claim > 0 and draft and anchor in draft.claims[issue.claim - 1].text)
         )
 
     def decide(self, previous: list["Round"], plan) -> Outcome:
@@ -97,7 +102,7 @@ class Round(BaseModel):
             return "OUTSIDE_PLAN"
         if verdict == "PASS" and not self.hard:
             return "PASS"
-        if any(not self.grounded(i, plan) for i in self.decision.issues):
+        if any(not self.grounded(i, plan, previous) for i in self.decision.issues):
             return "UNANCHORED"
         if verdict == "PASS":
             verdict = "NEED_REVISION"

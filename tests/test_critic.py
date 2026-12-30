@@ -611,3 +611,34 @@ async def test_stall_preserves_unresolved_defect_and_draft_after_restart():
     assert frame["stalls"] == 2 and frame["version"] == 1
     assert frame["prior_reads"][0]["call_id"] == s.hits[0][0].call_id
     assert s.inputs[4]["review"]["prior_reads"] == frame["prior_reads"]
+
+
+@pytest.mark.parametrize("links", [{"refs": ["p1"]}, {"refs": [], "anchor": "Four"}])
+async def test_stall_can_reference_the_draft_actually_in_view(links):
+    advice = assess("NEED_MORE_EVIDENCE", claim=1, code="METHOD", **links)
+    s = Script(DRAFT, MORE, READ, READ, advice, candidate("narrower"), OK)
+    rt, rid = await start(s)
+    assert (await rt.recover(rid))["status"] == "completed"
+    assert s.inputs[4]["review"]["candidate"] == decode(DRAFT["answer"])
+    assert (await rt.get_reviews(rid))[1]["version"] == 1
+
+    s = Script(READ, READ, advice)
+    rt, rid = await start(s)
+    assert (await rt.recover(rid))["reason"] == "invalid_issue"
+    assert s.inputs[2]["review"]["candidate"] is None
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+async def test_tool_anchor_requires_an_available_capability(allowed):
+    s = Script(
+        DRAFT,
+        assess("NEED_MORE_EVIDENCE", claim=0, refs=[], anchor="read"),
+        candidate("narrower"),
+        OK,
+    )
+    rt, rid = await start(s, tool=s.tool(policy=Policy.ALLOW if allowed else Policy.DENY))
+    status = await rt.recover(rid)
+    assert status["reason"] == ("review_passed" if allowed else "review_unanchored")
+    assert len(s.calls) == (4 if allowed else 2)
+    first = (await rt.get_reviews(rid))[0]
+    assert first["available_tools"] == [x["name"] for x in s.inputs[1]["available_tools"]]

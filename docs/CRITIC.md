@@ -30,6 +30,8 @@
 
 `get_status` 和固定名称的 `runtime.step_review`、`runtime.stalled_review`、`runtime.global_review` Span 只提供操作信息。授权的 `get_reviews` 重验后返回分任务的审查历史，包括失败前的意见。`get_history` 中局部通过可见，不代表可发布。`get_proposal` 仅返回全局完成的版本化候选、引用及版本。应用仍须绑定原档案、生成 [ProgramProposal](RESEARCH.md)、执行人工审批和乐观版本检查。凭证、原文和意见不得抄入普通日志。
 
+查空审查若展示旧稿，主张编号和原文锚点都指向该稿。没有旧稿时只能填写零。工具名锚点按作答时实际可用的能力核实。审查记录随原检查点保存，正式接入的策略标识为 `critic/3`。未启用策略的 Phase 5C 旧检查点可按原入口恢复。未发布的 `critic/1`、`critic/2` 开发快照没有迁移，若运行过这两个工程草案，应在各自归档结清回执。
+
 ## 可验证的边界
 
 在仓库根目录使用 Python 3.12 和 uv。以下两行仅用替身与进程内存储。
