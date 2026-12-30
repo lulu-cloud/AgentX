@@ -6,11 +6,12 @@ from agentx.llm import encode, fingerprint
 from agentx.runtime.budget import Ledger
 from agentx.runtime.context import WorkingMemory
 from agentx.runtime.contracts import Limits, Recall, Task, Tool, Verify, action_schema
-from agentx.runtime.critic import Check, ReviewPolicy
+from agentx.runtime.critic import Check, Claim, Draft, ReviewPolicy
+from agentx.runtime.outputs import result_fields
 from agentx.runtime.planning.context import PlanningContext, protocol
 from agentx.runtime.planning.contracts import PlanDraft
 from agentx.runtime.planning.validation import InvalidPlan
-from agentx.runtime.review import review_fields
+from agentx.runtime.review import activity_counts, review_fields, step_fields
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -170,18 +171,33 @@ def check_capacity(tasks: tuple[Task, ...], tools: dict[str, Tool], limits: Limi
         remaining_tokens=0,
         remaining_micros=0,
     )
+    # Each successful edge carries the fixed-length digest and at least one
+    # claim. This minimal shape is only measured, never delivered or persisted.
+    shortest = Draft(claims=[Claim(kind="fact", text=".", refs=[], covers=[1])])
+    index = {t.key: t for t in tasks}
     for i, task in enumerate(tasks):
         work = WorkingMemory(task)
-        upstream = []
-        if task.review.level == "global":
-            upstream = [
-                dict(key=t.key, criteria=t.review.criteria, status="completed")
-                for t in tasks
-                if t.key != task.key
-            ]
-        review = review_fields(work, limits.max_stalls, upstream)
+        aggregate = task.review.level == "global"
+        upstream, inputs = [], []
+        for key in task.receives:
+            row = result_fields(key, 1, "0" * 64, {}, shortest.claims, aggregate=aggregate)
+            if aggregate:
+                upstream.append(
+                    step_fields(
+                        key,
+                        "completed",
+                        index[key].review.criteria,
+                        activity_counts(0, 0),
+                        row,
+                    )
+                )
+            else:
+                inputs.append(row)
+        review = review_fields(work, limits.max_stalls, upstream, inputs=inputs)
         catalog = [tools[k].describe() for k in task.tools]
         for deciding in (False, True):
+            if deciding:
+                review = dict(review, candidate=shortest.model_dump(), version=1, complete=True)
             _, instructions, data = work.envelope(
                 catalog,
                 [],

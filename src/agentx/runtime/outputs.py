@@ -47,15 +47,27 @@ def projected(state: Checkpoint, source: TaskState, *, aggregate: bool = False) 
     if ref is None or source.plan["review"]["level"] != "step":
         raise InvalidCheckpoint("unapproved result input")
     last = source.reviews[-1]
+    return result_fields(
+        source.plan["key"],
+        last.version,
+        ref,
+        {r: last.versions[r] for r in source.refs},
+        last.draft.claims,
+        aggregate=aggregate,
+    )
+
+
+def result_fields(key, version, ref, versions, claims, *, aggregate: bool) -> dict:
+    """One public result shape for both delivery and size accounting."""
     fields = {"kind", "text", "refs"}
     if aggregate:
         fields.add("covers")
     return dict(
-        key=source.plan["key"],
-        version=last.version,
+        key=key,
+        version=version,
         result_ref=ref,
-        versions={r: last.versions[r] for r in source.refs},
-        claims=[claim.model_dump(include=fields) for claim in last.draft.claims],
+        versions=versions,
+        claims=[claim.model_dump(include=fields) for claim in claims],
     )
 
 

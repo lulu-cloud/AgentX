@@ -809,3 +809,40 @@ async def test_oversized_join_stops_recipient_without_losing_approved_sources(
     assert journal["approval"] and journal["lineage"][0]["result_ref"]
     assert not journal["lineage"][-1]["dependencies"][0]["received"]
     assert len(models.executor.provider.calls) == 2
+
+
+@pytest.mark.parametrize("intermediate", [False, True])
+async def test_fixed_input_metadata_must_fit_before_any_reader_starts(intermediate):
+    roots = [dict(READ_SPEC, key=f"investigation{i}") for i in range(4)]
+    keys = [t["key"] for t in roots]
+
+    def graph(size):
+        merge = dict(END, depends_on=keys, inputs=keys, acceptance_criteria=["x" * size])
+        tasks = [*roots, merge]
+        if intermediate:
+            merge["key"] = "merge"
+            deps = [*keys, "merge"]
+            tasks.append(dict(END, depends_on=deps, inputs=deps))
+        return dict(GRAPH, tasks=tasks, completion_criteria=tasks[-1]["acceptance_criteria"])
+
+    writers = [READ, DRAFT] * 4 + [DRAFT] * (1 + intermediate)
+    models = channels(
+        graph(2500), graph(100), actions=writers, decisions=(OK,) * (5 + intermediate)
+    )
+    _, rt, rid = await start(
+        models, limits=replace(LIMITS, input_bytes=9000, max_calls=24, max_iterations=24)
+    )
+    status = await rt.recover(rid)
+    assert status["status"] == "waiting_human" and calls(status) == [
+        "router",
+        "planner",
+        "planner",
+    ]
+    attempts = (await rt.get_plan(rid))["attempts"]
+    assert attempts[1]["errors"][0]["code"] == "context" and not attempts[2]["errors"]
+    assert attempts[1]["errors"][0]["path"] == "tasks.4"
+    (q,) = await rt.pending(rid)
+    await rt.respond(rid, q["request_id"], approved=True)
+    done = await rt.recover(rid)
+    assert done["status"] == "completed" and done["budget"]["tools"] == 4
+    assert (await rt.get_proposal(rid)) is not None

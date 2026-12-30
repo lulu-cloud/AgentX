@@ -86,10 +86,19 @@ def _activity(state, t, step):
         and c.received_us
         and not c.error
     ]
-    return {
-        "tool_receipts": len(rows),
-        "nonempty_receipts": sum(bool(c.result_refs) for c in rows),
-    }
+    return activity_counts(len(rows), sum(bool(c.result_refs) for c in rows))
+
+
+def activity_counts(total, nonempty):
+    return {"tool_receipts": total, "nonempty_receipts": nonempty}
+
+
+def step_fields(key, status, criteria, activity, result):
+    row = dict(key=key, status=status, criteria=criteria, draft=None, **activity)
+    if result is not None:
+        row.update(result)
+        row["draft"] = {"claims": row.pop("claims")}
+    return row
 
 
 def steps(state, t):
@@ -101,18 +110,17 @@ def steps(state, t):
         rows = []
         for key in t.plan["receives"]:
             x = index[key]
-            row = dict(
-                key=key,
-                status=x.status,
-                criteria=x.plan["review"]["criteria"],
-                draft=None,
-                **_activity(state, t, x),
+            rows.append(
+                step_fields(
+                    key,
+                    x.status,
+                    x.plan["review"]["criteria"],
+                    _activity(state, t, x),
+                    outputs.projected(state, x, aggregate=True)
+                    if x.status == "completed"
+                    else None,
+                )
             )
-            if x.status == "completed":
-                result = outputs.projected(state, x, aggregate=True)
-                row["draft"] = {"claims": result.pop("claims")}
-                row.update(result)
-            rows.append(row)
         return rows
     return [
         dict(
