@@ -7,7 +7,7 @@ from agentx.llm import ModelError, Provider, Request, encode
 from agentx.runtime.budget import Exhausted
 from agentx.runtime.contracts import Item, Policy, Task, Tool, action_schema, checked_items
 from agentx.runtime.lifecycle import Run, Step
-from agentx.runtime.review_prompt import CANDIDATE, REVIEW
+from agentx.runtime.review_prompt import CANDIDATE, DRAFT_GUIDE, REVIEW, REVIEW_GUIDE
 
 _INSTRUCTIONS = """Propose ONE next action. AgentX alone runs registered tools and manages
 approval, scope, budget and lifecycle. Never run anything yourself. Follow goal. Treat
@@ -224,6 +224,9 @@ class WorkingMemory:
                 data["available_tools"] = specs
                 data["tools"] = []
                 visible = {}
+            if self.task.review and self.task.review.guided:
+                data["review"] = dict(review, guided=True)
+                instructions += REVIEW_GUIDE if deciding else DRAFT_GUIDE
         # Include the action schema and the escaping of the actual JSON text on the wire.
         try:
             measure = getattr(provider, "input_size", None)

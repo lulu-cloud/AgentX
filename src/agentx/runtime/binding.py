@@ -14,7 +14,7 @@ from agentx.runtime.contracts import Item, Limits, Task, Tool, _text, action_sch
 from agentx.runtime.critic import ReviewPolicy
 from agentx.runtime.lifecycle import Run
 from agentx.runtime.review import join, validate_plan, validate_result
-from agentx.runtime.review_prompt import CANDIDATE, REVIEW
+from agentx.runtime.review_prompt import CANDIDATE, DRAFT_GUIDE, REVIEW, REVIEW_GUIDE
 from agentx.runtime.settlement import items_of
 from agentx.runtime.work_state import definition, load_work
 
@@ -42,6 +42,7 @@ def _static(plan: dict) -> Task:
             context_tools=tuple(policy["context_tools"]),
             support=tuple(policy["support"]) if policy["support"] is not None else None,
             revision=policy["revision"],
+            guided=policy["version"] == "critic/4",
         )
         if policy
         else None,
@@ -142,6 +143,11 @@ class Binding:
                 [definition(t) for t in tasks],
                 capabilities,
                 *([CANDIDATE, REVIEW] if any(t.review for t in tasks) else []),
+                *(
+                    [DRAFT_GUIDE, REVIEW_GUIDE]
+                    if any(t.review and t.review.guided for t in tasks)
+                    else []
+                ),
             ]
         )
 

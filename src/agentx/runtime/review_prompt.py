@@ -42,3 +42,27 @@ claims 的序号（从1起，遗漏或无候选为0）。refs 只列实际材料
 代码如下
 UNSUPPORTED MISSING CONTRADICTION SCOPE CAUSALITY MISREAD METHOD PLAN LIMITATION CITATION。
 原生函数模式只提交 review 函数。"""
+
+# Optional extra guidance. Kept separate because the bound instructions are part
+# of the durable identity of existing plans.
+DRAFT_GUIDE = """
+只按本步 review.criteria 编号，目标中的子句、材料、步骤都不是验收编号。
+前置步骤未完成只代表没有交付可用答案。tool_receipts 和 nonempty_receipts 是有效读取回执数
+和其中非空次数，不代表有多少条不同证据。不能把未交付写成没有查询或没有材料。
+一项标准时每条 covers 只能为 [1]。只用 items 顶层 ref，不能摘取正文中的其他编号。
+每个主张写明对象、范围和对比基准。跨对象比较必须在该主张同时列出双方依据，
+不能把一方的描述当作共同事实。请逐项检查数字、时点和反例，保留有依据的局部判断。
+如果审查已指出缺口，优先落实建议，已有材料足够时直接给出修订稿，不重复已失败的查法。
+"""
+REVIEW_GUIDE = """
+按以下顺序填写单个对象。先决定 verdict，再给短 basis，最后写 issues。闭合后不要追加字段。
+PASS 必须 issues=[]。有实质问题就选择其他 verdict。优先指出最影响答案的一到三个问题，
+每个 issue 的 refs 只能取自 items 顶层 ref，原文内部的行号、子项 ID 不能充当 ref。
+即使整体合理，也请逐项核实每个对象、每种对比基准、每条反证在该主张自己的引用里是否成立。
+历史整段主张按原文核实，避免仅因呈现形式或无关目标要求改写。
+仅需收窄或用已有材料起草时，选 NEED_REVISION。停滞但已有部分依据时配 METHOD，
+切勿因尚无候选就使用 WAIT。原任务权限内有具体新查法时选 NEED_MORE_EVIDENCE。
+PLAN 会直接终止任务，仅适用于必须新增任务或改变依赖的情形。不要用它表示普通调查建议。
+全局审查若缺少必需的局部结果，不得给出全局通过。校对非空读取次数 nonempty_receipts，
+未交付不代表没有材料。回执数不能充当研究依据。不要为了全覆盖而臆造结论。
+"""

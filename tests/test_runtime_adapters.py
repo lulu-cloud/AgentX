@@ -651,7 +651,8 @@ async def test_payment_and_protocol_limits_precede_the_first_slot(env, tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_separate_native_review_and_budget_pinned_at_first_call(tmp_path, env):
+@pytest.mark.parametrize("guided", [False, True])
+async def test_separate_native_review_and_budget_pinned_at_first_call(tmp_path, env, guided):
     from test_reliable_runtime import Local
 
     from agentx.runtime import ReliableRuntime, ReviewPolicy
@@ -664,6 +665,20 @@ async def test_separate_native_review_and_budget_pinned_at_first_call(tmp_path, 
         snapshot = decode(body["messages"][-1]["content"])
         assert snapshot["selection"]["input_bytes"] == len(req.content)
         seen.append(names)
+        reviewing = names == ["review"]
+        assert snapshot["review"].get("guided", False) is guided
+        for native in body["tools"]:
+            func = native["function"]
+            if func["name"] == "ask_human":
+                continue
+            schema = func["parameters"]["properties"]
+            row = schema["issues" if reviewing else "claims"]["items"]["properties"]
+            assert row["refs"]["items"].get("enum") == (["p1"] if guided else None)
+            if reviewing:
+                assert row["claim"].get("maximum") == (1 if guided else 32)
+                assert row["criterion"]["maximum"] == (1 if guided else 24)
+            else:
+                assert row["covers"]["items"]["maximum"] == (1 if guided else 24)
         control = (
             invoke("review", dict(verdict="PASS", basis="Signed row", issues=[]))
             if (names == ["review"])
@@ -688,7 +703,7 @@ async def test_separate_native_review_and_budget_pinned_at_first_call(tmp_path, 
         "check",
         (),
         initial=(Item("p1", "Signed"),),
-        review=ReviewPolicy(objective="check", criteria=("Read the row",)),
+        review=ReviewPolicy(objective="check", criteria=("Read the row",), guided=guided),
     )
     limits = Limits(
         input_micros=2,
@@ -708,3 +723,30 @@ async def test_separate_native_review_and_budget_pinned_at_first_call(tmp_path, 
     for invalid in (0, 101, True):
         with pytest.raises(ModelError, match="configuration"):
             provider(invalid)
+
+
+@pytest.mark.parametrize("role", ["runtime_candidate", "runtime_review"])
+@pytest.mark.parametrize("refs", [[], ["receipt.group", "invoice"]])
+def test_guidance_bounds_are_local_and_do_not_mint_nested_references(role, refs):
+    snapshot = dict(
+        tools=[],
+        items=[dict(ref=k, summary="see line #43") for k in refs],
+        review=dict(guided=True, criteria=["one", "two"], candidate=None),
+    )
+    request = replace(TURN, name=role, data=encode(snapshot))
+    body = runtime_adapters._body(request)
+    assert len(encode(body).encode()) == DeepSeek.input_size(request)
+    assert "#43" not in encode(body["tools"])
+    review = role == "runtime_review"
+    for native in body["tools"]:
+        schema = native["function"]["parameters"]["properties"]
+        if native["function"]["name"] == "ask_human":
+            continue
+        row = schema["issues" if review else "claims"]["items"]["properties"]
+        assert row["refs"]["items"]["enum"] == refs if refs else row["refs"]["maxItems"] == 0
+        if review:
+            assert row["claim"]["maximum"] == 0
+            assert row["criterion"]["maximum"] == 2
+        else:
+            assert row["covers"]["items"]["maximum"] == 2
+    assert "receipt.group" not in encode(runtime_adapters._body(TURN))

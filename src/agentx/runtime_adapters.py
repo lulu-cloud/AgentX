@@ -147,6 +147,34 @@ def _schema(model):
     return expand(schema)
 
 
+def _review_schema(model, snapshot):
+    """Describe only local identifiers. The provider may ignore all schema hints."""
+    schema = _schema(model)
+    review = snapshot.get("review")
+    if not review or review.get("guided") is not True:
+        return schema
+    size = len(review["criteria"])
+    fields = schema["properties"]
+    group = "issues" if model is Verdict else "claims"
+    values = fields[group]["items"]["properties"]
+    if model is Verdict:
+        draft = review.get("candidate")
+        values["claim"]["maximum"] = len(draft["claims"]) if draft else 0
+        values["criterion"]["maximum"] = size
+        fields["verdict"]["description"] = (
+            "若通过，issues 必须为空。有待改问题时不要选择 PASS。"
+        )
+    else:
+        values["covers"]["items"]["maximum"] = size
+        values["covers"]["maxItems"] = size
+    refs = [row["ref"] for row in snapshot["items"]]
+    if refs:
+        values["refs"]["items"]["enum"] = refs
+    else:
+        values["refs"]["maxItems"] = 0
+    return schema
+
+
 def _body(request: Request) -> dict:
     # A fresh snapshot uses no orphaned native call IDs. Move schemas to the
     # real tools field and retain policy/version/output metadata in the snapshot.
@@ -162,13 +190,15 @@ def _body(request: Request) -> dict:
         native = "\n本次只调用唯一的 review 函数并填写字段，不输出文本或请求其他操作。"
         funcs = [
             dict(
-                name="review", description="提交一次独立审查意见。", parameters=_schema(Verdict)
+                name="review",
+                description="提交一次独立审查意见。",
+                parameters=_review_schema(Verdict, snapshot),
             )
         ]
     elif request.name == "runtime_candidate":
         for func in funcs:
             if func["name"] in ("finish", "insufficient"):
-                func["parameters"] = _schema(Draft)
+                func["parameters"] = _review_schema(Draft, snapshot)
         native += "直接填写 claims 数组，无需给出外层 answer、refs。"
     names = {"tools", *_CONTROL}
     for tool in tools:

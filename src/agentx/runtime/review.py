@@ -57,6 +57,26 @@ def join(state, tasks, tools):
     return tasks
 
 
+def _activity(state, t, step):
+    if t.plan["review"]["version"] != "critic/4":
+        return {}
+    # A failed dependency did not deliver a usable answer. Only disclose the
+    # number of applied read receipts, never its arguments, attempted draft or items.
+    rows = [
+        c
+        for c in state.calls
+        if c.task_id == step.task_id
+        and c.kind == "tool"
+        and c.stage == "applied"
+        and c.received_us
+        and not c.error
+    ]
+    return {
+        "tool_receipts": len(rows),
+        "nonempty_receipts": sum(bool(c.result_refs) for c in rows),
+    }
+
+
 def steps(state, t):
     if t.plan["review"]["level"] != "global":
         return []
@@ -71,6 +91,7 @@ def steps(state, t):
             + [{k: r[k] for k in ("name", "status", "refs")} for r in x.work["feedback"]]
             if x.answer
             else [],
+            **_activity(state, t, x),
         )
         for x in state.tasks
         if x.plan["key"] in t.plan["depends_on"]

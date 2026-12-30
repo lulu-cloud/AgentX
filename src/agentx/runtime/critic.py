@@ -135,6 +135,7 @@ class ReviewPolicy:
     support: tuple[int, ...] | None = None
     check: Check | None = field(default=None, repr=False)
     revision: str = "1"
+    guided: bool = False
 
     def __post_init__(self):
         if self.support is not None:
@@ -148,7 +149,8 @@ class ReviewPolicy:
                 raise ValueError("immutable policy required")
             _unique(values)
         if (
-            type(self.level) is not str
+            type(self.guided) is not bool
+            or type(self.level) is not str
             or self.level not in ("step", "global")
             or not 1 <= len(self.criteria) <= 24
             or any(
@@ -169,7 +171,7 @@ class ReviewPolicy:
 
     def definition(self):
         return dict(
-            version="critic/3",
+            version="critic/4" if self.guided else "critic/3",
             objective=self.objective,
             criteria=list(self.criteria),
             level=self.level,

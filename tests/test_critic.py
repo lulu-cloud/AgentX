@@ -642,3 +642,84 @@ async def test_tool_anchor_requires_an_available_capability(allowed):
     assert len(s.calls) == (4 if allowed else 2)
     first = (await rt.get_reviews(rid))[0]
     assert first["available_tools"] == [x["name"] for x in s.inputs[1]["available_tools"]]
+
+
+@pytest.mark.parametrize("guided", [False, True])
+async def test_prompt_policy_survives_reopen_and_cannot_be_changed_by_resolver(guided):
+    task = replace(STEP, review=replace(POLICY, guided=guided))
+    with pytest.raises(ValueError, match="invalid review"):
+        replace(POLICY, guided=1)
+    s = Script(DRAFT, OK)
+    db = Local()
+    first = s.host(db)
+    rid = await first.submit((task,))
+    plan = db.row()["tasks"][0]["plan"]["review"]
+    assert plan["version"] == ("critic/4" if guided else "critic/3")
+    assert "guided" not in plan
+    swapped = replace(task, review=replace(POLICY, guided=not guided))
+    fork = Local()
+    fork.rows = db.rows.copy()
+    wrong = s.host(fork, resolve=lambda _: (swapped,))
+    with pytest.raises(PermissionError):
+        await wrong.get_reviews(rid)
+    result = await wrong.recover(rid)
+    assert (result["status"], result["reason"]) == ("failed", "permission")
+    assert not s.hits and not s.calls
+    back = s.host(db)
+    assert (await back.recover(rid))["status"] == "completed"
+    assert len(s.inputs) == 2
+    assert all(i["review"].get("guided", False) is guided for i in s.inputs)
+
+
+@pytest.mark.parametrize(
+    "bad,reason",
+    [
+        (assess(refs=["line.43"]), "invalid_issue"),
+        (assess(code="PLAN"), "review_outside_plan"),
+        (assess(claim=2), "invalid_issue"),
+        (
+            action(
+                answer=encode(
+                    dict(verdict="PASS", basis="looks valid", issues=[issue().model_dump()])
+                )
+            ),
+            "invalid_output",
+        ),
+        (
+            action(
+                answer=encode(dict(verdict="WAIT", basis="stop", issues=[issue().model_dump()]))
+                + "}"
+            ),
+            "invalid_output",
+        ),
+    ],
+)
+async def test_schema_guidance_never_substitutes_for_runtime_checks(bad, reason):
+    task = replace(STEP, review=replace(POLICY, guided=True))
+    s = Script(DRAFT, bad)
+    rt, rid = await start(s, tasks=(task,))
+    result = await rt.recover(rid)
+    assert result["status"] == "failed" and result["reason"] == reason
+    assert len(s.calls) == 2 and result["calls"][-1]["metered"]
+    assert not await rt.get_proposal(rid)
+
+
+@pytest.mark.parametrize("guided", [False, True])
+async def test_failed_branch_counts_without_body_are_not_evidence(guided):
+    async def original(rows):
+        return set(rows) <= {EXTRA}
+
+    last = replace(
+        TOTAL, initial=(EXTRA,), verify=original, review=replace(TOTAL.review, guided=guided)
+    )
+    s = Script(READ, DRAFT, assess("REJECT"), candidate("Another source", refs=["p2"]), OK)
+    rt, rid = await start(s, (STEP, last))
+    assert (await rt.recover(rid))["status"] == "failed"
+    for prompt in s.inputs[-2:]:
+        [other] = prompt["review"]["steps"]
+        assert not other["draft"] and other["status"] == "failed" and not other["tools"]
+        assert other.get("tool_receipts") == (1 if guided else None)
+        assert other.get("nonempty_receipts") == (1 if guided else None)
+        assert PAGE.summary not in encode(prompt) and "p1" not in encode(prompt)
+    assert (await rt.get_reviews(rid))[-1]["disposition"] == "OUTSIDE_PLAN"
+    assert not await rt.get_proposal(rid)
